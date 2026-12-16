@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Mock 51job Chat Search</title>
+  </head>
+  <body>
+    <div class="joblist-item-job-wrapper">
+      <div
+        class="joblist-item-job"
+        sensorsname="JobShortExposure"
+        sensorsdata='{"jobId":"1000","jobTitle":"前端开发工程师","jobSalary":"20-30k","jobArea":"北京","jobYear":"3-5年","jobDegree":"本科","companyId":"1"}'
+      >
+        <div class="joblist-item-left">
+          <span class="jname">前端开发工程师</span>
+          <span class="sal">20-30k</span>
+          <span class="company-name cname">示例科技</span>
+          <div class="joblist-item-tags">
+            <div class="tag">React</div>
+          </div>
+        </div>
+        <button id="chat-btn" type="button" class="btn apply">去聊聊</button>
+      </div>
+    </div>
+    <script>
+      document.getElementById('chat-btn').addEventListener('click', () => {
+        window.open('mock-chat.html', '_blank');
+      });
+    </script>
+  </body>
+</html>

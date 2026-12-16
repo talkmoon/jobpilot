@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Mock Job Detail</title>
+  </head>
+  <body>
+    <h1>前端开发工程师</h1>
+    <p>示例科技</p>
+    <button id="apply-btn" type="button">申请职位</button>
+    <div id="apply-dialog" role="dialog" style="display: none">
+      <p>选择投递简历</p>
+      <label><input type="radio" name="resume" value="default" checked /> 默认简历</label>
+      <button id="confirm-apply" type="button">确认投递</button>
+    </div>
+    <div id="toast"></div>
+    <script>
+      const button = document.getElementById('apply-btn');
+      const dialog = document.getElementById('apply-dialog');
+      button.addEventListener('click', () => {
+        dialog.style.display = 'block';
+      });
+      document.getElementById('confirm-apply').addEventListener('click', () => {
+        dialog.style.display = 'none';
+        button.disabled = true;
+        button.textContent = '已投递';
+        document.getElementById('toast').textContent = '投递成功';
+      });
+    </script>
+  </body>
+</html>

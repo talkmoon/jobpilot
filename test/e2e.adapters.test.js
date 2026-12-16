@@ -1,0 +1,157 @@
+import test, { after, before } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { once } from 'node:events';
+import { BrowserManager } from '../src/browserManager.js';
+import { BaseAdapter } from '../src/platforms/base.js';
+import { adapters } from '../src/platforms/index.js';
+
+const fixtureDir = path.join(process.cwd(), 'test', 'fixtures');
+let server;
+let base;
+
+before(async () => {
+  server = http.createServer((request, response) => {
+    const url = new URL(request.url, 'http://127.0.0.1');
+    const fileName = path.basename(decodeURIComponent(url.pathname));
+    const filePath = path.join(fixtureDir, fileName);
+    if (!fs.existsSync(filePath)) {
+      response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      response.end('not found');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    response.end(fs.readFileSync(filePath));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  base = `http://127.0.0.1:${server.address().port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => server.close(resolve));
+});
+
+function tempDir(prefix) {
+  return fs.mkdtempSync(path.join(process.cwd(), 'test', `.tmp-e2e-${prefix}-`));
+}
+
+async function launchMockPage(t, dataDir) {
+  const manager = new BrowserManager({ dataDir, store: null, logger: { debug() {} } });
+  try {
+    const page = await manager.page('job51', { headless: true });
+    return { manager, page };
+  } catch (error) {
+    await manager.closeAll().catch(() => {});
+    t.skip(`当前环境无法启动浏览器：${String(error.message).split('\n')[0]}`);
+    return null;
+  }
+}
+
+class MockDetailAdapter extends BaseAdapter {
+  constructor() {
+    super({ id: 'mock', name: 'Mock平台', short: 'M', brand: '#0f9f7a' });
+    this.applyButtonSelectors = ['#apply-btn'];
+    this.applyLabels = ['申请职位'];
+    this.alreadyTexts = ['已投递', '继续沟通'];
+    this.successTexts = ['投递成功', '已投递'];
+    this.searchReadySelectors = [];
+  }
+}
+
+test('BaseAdapter clicks apply, confirms the dialog, and detects success', async (t) => {
+  const dataDir = tempDir('base');
+  const launched = await launchMockPage(t, dataDir);
+  if (!launched) return;
+  try {
+    const adapter = new MockDetailAdapter();
+    const job = {
+      id: 'mock:1',
+      platform: 'mock',
+      externalId: '1',
+      title: '前端开发工程师',
+      url: `${base}/mock-base-detail.html`,
+    };
+    const result = await adapter.apply(launched.page, job, {
+      greeting: '您好',
+      prefs: { autoUploadResume: false },
+      takeScreenshot: async () => null,
+    });
+    assert.equal(result.status, 'applied');
+    assert.equal(await launched.page.locator('#apply-btn').innerText(), '已投递');
+    assert.equal(await launched.page.locator('#toast').innerText(), '投递成功');
+  } finally {
+    await launched.manager.closeAll().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Job51Adapter applies from a search-result card and confirms the dialog', async (t) => {
+  const dataDir = tempDir('job51');
+  const launched = await launchMockPage(t, dataDir);
+  if (!launched) return;
+  try {
+    const adapter = adapters.job51;
+    const job = {
+      id: 'job51:999',
+      platform: 'job51',
+      externalId: '999',
+      title: '前端开发工程师',
+      company: '示例科技',
+      url: `${base}/mock-51job.html`,
+      sourceUrl: `${base}/mock-51job.html`,
+      sourceKeyword: '前端开发',
+      city: '北京',
+    };
+    const result = await adapter.apply(launched.page, job, {
+      greeting: '您好，我想进一步了解这个岗位。',
+      prefs: { autoUploadResume: false },
+      takeScreenshot: async () => null,
+    });
+    assert.equal(result.status, 'applied');
+    assert.equal(result.message, '投递成功');
+    assert.equal(await launched.page.locator('#apply-btn').innerText(), '已投递');
+  } finally {
+    await launched.manager.closeAll().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Job51Adapter opens a chat popup and sends the greeting', async (t) => {
+  const dataDir = tempDir('job51chat');
+  const launched = await launchMockPage(t, dataDir);
+  if (!launched) return;
+  try {
+    const adapter = adapters.job51;
+    const greeting = '您好，我是张三，有5年前端开发经验。';
+    const job = {
+      id: 'job51:1000',
+      platform: 'job51',
+      externalId: '1000',
+      title: '前端开发工程师',
+      company: '示例科技',
+      url: `${base}/mock-51job-chat.html`,
+      sourceUrl: `${base}/mock-51job-chat.html`,
+      sourceKeyword: '前端开发',
+      city: '北京',
+    };
+    const result = await adapter.apply(launched.page, job, {
+      greeting,
+      prefs: { autoUploadResume: false },
+      takeScreenshot: async () => null,
+    });
+    assert.equal(result.status, 'applied');
+    assert.equal(result.greetingSent, true);
+    const chatPage = launched.manager.sessions
+      .get('job51')
+      .context.pages()
+      .find((page) => page.url().includes('mock-chat.html'));
+    assert.ok(chatPage, '未找到聊天页面');
+    assert.equal(await chatPage.locator('#messages').innerText(), greeting);
+  } finally {
+    await launched.manager.closeAll().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});

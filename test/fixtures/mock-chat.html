@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>Mock Chat</title>
+  </head>
+  <body>
+    <h1>沟通中</h1>
+    <div id="messages"></div>
+    <textarea id="chat-input" placeholder="输入消息"></textarea>
+    <button id="send" type="button">发送</button>
+    <script>
+      const input = document.getElementById('chat-input');
+      const messages = document.getElementById('messages');
+      document.getElementById('send').addEventListener('click', () => {
+        const text = input.value.trim();
+        if (!text) return;
+        const row = document.createElement('div');
+        row.textContent = text;
+        messages.appendChild(row);
+        input.value = '';
+      });
+    </script>
+  </body>
+</html>
