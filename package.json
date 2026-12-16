@@ -1,6 +1,6 @@
 {
   "name": "jobpilot",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "JobPilot 求职助手：本地运行的简历自动投递与求职管理工具",
   "type": "module",

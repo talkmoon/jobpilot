@@ -12,7 +12,7 @@ import { cityCode } from './cities.js';
 export class BossAdapter extends BaseAdapter {
   constructor() {
     super(PLATFORM_META.boss);
-    this.searchReadySelectors = ['.job-card-wrapper', '.job-list-box', 'a[href*="/job_detail/"]'];
+    this.searchReadySelectors = ['.job-card-wrapper', '.job-card-wrap', '.job-list-box', 'a[href*="/job_detail/"]'];
     this.applyButtonSelectors = [
       '.btn-startchat',
       'a.btn-startchat',
@@ -31,7 +31,30 @@ export class BossAdapter extends BaseAdapter {
     const code = cityCode('boss', city);
     if (code) params.set('city', code);
     params.set('page', String(page || 1));
-    return `https://www.zhipin.com/web/geek/job?${params.toString()}`;
+    return `https://www.zhipin.com/web/geek/jobs?${params.toString()}`;
+  }
+
+  isSearchUrl(url) {
+    const text = String(url || '');
+    if (!/^https?:\/\/(?:[^/]+\.)?zhipin\.com\/web\/geek\/jobs?\/?(?:[?#]|$)/i.test(text)) {
+      return false;
+    }
+    return !/[?&]_security_check=/i.test(text);
+  }
+
+  assertSearchPage(page) {
+    if (!this.isSearchUrl(page.url())) {
+      throw new NeedsAttentionError('BOSS直聘 没有进入职位搜索结果页，请完成安全验证后重试', {
+        kind: 'verification',
+      });
+    }
+  }
+
+  async handleVerification(page, error, control) {
+    await this.waitForVerificationClearance(page, control, {
+      timeoutMs: 180000,
+      readyCheck: (info) => this.isSearchUrl(info.url),
+    });
   }
 
   canonicalJobUrl(url) {
@@ -41,8 +64,9 @@ export class BossAdapter extends BaseAdapter {
   }
 
   async extractJobs(page) {
+    this.assertSearchPage(page);
     const rawCards = await page.evaluate(() => {
-      const wrappers = [...document.querySelectorAll('.job-card-wrapper')];
+      const wrappers = [...document.querySelectorAll('.job-card-wrapper, .job-card-wrap')];
       const nodes = wrappers.length ? wrappers : [...document.querySelectorAll('.job-card-body')];
       return nodes
         .map((node) => {
@@ -54,10 +78,12 @@ export class BossAdapter extends BaseAdapter {
           } catch {
             return null;
           }
+          if (!/\/job_detail\/[^/?#]+/i.test(url)) return null;
           const text = (element) => (element?.innerText || '').replace(/\s+/g, ' ').trim();
           const title =
             text(node.querySelector('.job-name')) ||
             text(node.querySelector('.job-title .name')) ||
+            text(node.querySelector('.job-title')) ||
             text(link.querySelector('span')) ||
             link.getAttribute('title') ||
             '';
@@ -84,14 +110,15 @@ export class BossAdapter extends BaseAdapter {
         .filter(Boolean);
     });
 
+    let rawList;
     if (!rawCards.length) {
       const fallback = await extractJobLinks(page, {
-        hrefPattern: '/job_detail/',
-        cardSelectors: ['.job-card-wrapper', '.job-card-body', 'li', 'article'],
-        titleSelectors: ['.job-name', '.job-title .name', 'h3'],
+        hrefPattern: '/job_detail/[^/?#]+',
+        cardSelectors: ['.job-card-wrapper', '.job-card-wrap', '.job-card-body', '[class*="job-card"]', 'li', 'article'],
+        titleSelectors: ['.job-name', '.job-title .name', '.job-title', 'h3'],
         maxItems: 60,
       });
-      return fallback.map((raw) => {
+      rawList = fallback.map((raw) => {
         const inferred = inferMetaFromLines(raw.lines);
         const cityLine =
           raw.lines.find((line) => /^[\u4e00-\u9fa5]{2,8}(?:[·\-—][\u4e00-\u9fa5]{2,10})?$/.test(line) && !/不限|经验|学历/.test(line)) || '';
@@ -106,18 +133,20 @@ export class BossAdapter extends BaseAdapter {
           recruiter: '',
         };
       });
+    } else {
+      rawList = rawCards.map((raw) => {
+        const inferred = inferMetaFromLines(raw.lines);
+        return {
+          ...raw,
+          salary: raw.salary || inferred.salary,
+          experience: inferred.experience,
+          degree: inferred.degree,
+          description: raw.cardText,
+        };
+      });
     }
-
-    return rawCards.map((raw) => {
-      const inferred = inferMetaFromLines(raw.lines);
-      return {
-        ...raw,
-        salary: raw.salary || inferred.salary,
-        experience: inferred.experience,
-        degree: inferred.degree,
-        description: raw.cardText,
-      };
-    });
+    this.assertSearchPage(page);
+    return rawList;
   }
 
   async performApply(page, job, context) {

@@ -61,6 +61,81 @@ class MockDetailAdapter extends BaseAdapter {
   }
 }
 
+class MockVerificationAdapter extends BaseAdapter {
+  constructor() {
+    super({ id: 'mockverify', name: 'Mock验证平台', short: 'MV', brand: '#9a6bff' });
+    this.searchReadySelectors = [];
+  }
+
+  searchUrl() {
+    return `${base}/mock-verify.html`;
+  }
+
+  async extractJobs() {
+    return [
+      {
+        url: `${base}/job_detail/mock-verify-1.html`,
+        title: '前端开发工程师',
+        company: '示例科技',
+        salary: '20-30k',
+        city: '北京',
+      },
+    ];
+  }
+
+  async handleVerification(page, error, control) {
+    await this.waitForVerificationClearance(page, control, {
+      timeoutMs: 15000,
+      readyCheck: (info) => info.url.includes('/mock-results.html'),
+    });
+  }
+}
+
+test('BossAdapter uses the current BOSS search results route', () => {
+  const url = adapters.boss.searchUrl({ keyword: '后端开发', city: '西安', page: 1 });
+  assert.match(url, /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs\?/);
+  assert.match(url, /city=101110100/);
+  assert.match(url, /query=%E5%90%8E%E7%AB%AF%E5%BC%80%E5%8F%91/);
+  assert.equal(adapters.boss.isSearchUrl('https://www.zhipin.com/web/geek/jobs?query=x'), true);
+  assert.equal(
+    adapters.boss.isSearchUrl('https://www.zhipin.com/web/geek/jobs?query=x&_security_check=5_1'),
+    false,
+  );
+  assert.equal(adapters.boss.isSearchUrl('https://www.zhipin.com/'), false);
+});
+
+test('BaseAdapter waits for manual verification and then continues collecting', async (t) => {
+  const dataDir = tempDir('verify');
+  const launched = await launchMockPage(t, dataDir);
+  if (!launched) return;
+  try {
+    const adapter = new MockVerificationAdapter();
+    const logs = [];
+    const jobs = await adapter.collect(
+      launched.page,
+      { keyword: '前端开发', city: '北京', page: 1 },
+      {
+        visible: true,
+        log: (text) => logs.push(text),
+        cancelled: () => false,
+        throwIfCancelled: () => {},
+      },
+    );
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].title, '前端开发工程师');
+    assert.match(launched.page.url(), /mock-results\.html/);
+    assert.ok(logs.some((line) => line.includes('需要你在浏览器窗口中完成安全验证')));
+    assert.ok(logs.some((line) => line.includes('页面已恢复')));
+    await assert.rejects(
+      () => adapters.boss.extractJobs(launched.page),
+      (error) => error.name === 'NeedsAttentionError' && error.kind === 'verification',
+    );
+  } finally {
+    await launched.manager.closeAll().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('BaseAdapter clicks apply, confirms the dialog, and detects success', async (t) => {
   const dataDir = tempDir('base');
   const launched = await launchMockPage(t, dataDir);

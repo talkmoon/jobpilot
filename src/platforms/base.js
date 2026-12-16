@@ -9,6 +9,15 @@ const VERIFY_TEXT_PATTERN =
   /请完成(?:安全)?验证|请按住滑块|拖动到最右边|访问验证|滑动验证|人机验证|安全验证|安全中心|验证中心|访问异常|操作过于频繁|请求过于频繁|Security Verification/i;
 const LOGIN_URL_PATTERN = /(?:\/login|\/signin|\/sign-in|\/passport(?:\/|$)|\/auth(?:\/|$))/i;
 
+function isVerificationInfo(info) {
+  return Boolean(
+    info &&
+      (VERIFY_URL_PATTERN.test(info.url) ||
+        VERIFY_TITLE_PATTERN.test(info.title) ||
+        VERIFY_TEXT_PATTERN.test(info.text)),
+  );
+}
+
 const DIALOG_SELECTOR = [
   '[role="dialog"]',
   '.ant-modal',
@@ -266,22 +275,34 @@ export class BaseAdapter {
     };
   }
 
-  async assertUsable(page) {
-    let info;
-    try {
-      info = await page.evaluate(() => ({
-        url: location.href,
-        title: document.title,
-        text: (document.body?.innerText || '').slice(0, 50000),
-      }));
-    } catch (error) {
-      throw new NeedsAttentionError(`页面不可用：${error.message.slice(0, 120)}`, { kind: 'site' });
+  async getPageInfo(page, attempts = 3) {
+    let lastError;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try {
+        return await page.evaluate(() => ({
+          url: location.href,
+          title: document.title,
+          text: (document.body?.innerText || '').slice(0, 50000),
+        }));
+      } catch (error) {
+        lastError = error;
+        if (page.isClosed()) break;
+        await page.waitForTimeout(350).catch(() => {});
+      }
     }
-    if (
-      VERIFY_URL_PATTERN.test(info.url) ||
-      VERIFY_TITLE_PATTERN.test(info.title) ||
-      VERIFY_TEXT_PATTERN.test(info.text)
-    ) {
+    throw new NeedsAttentionError(
+      `页面不可用：${(lastError?.message || '页面访问失败').slice(0, 120)}`,
+      { kind: 'site' },
+    );
+  }
+
+  isVerificationInfo(info) {
+    return isVerificationInfo(info);
+  }
+
+  async assertUsable(page) {
+    const info = await this.getPageInfo(page);
+    if (this.isVerificationInfo(info)) {
       throw new NeedsAttentionError(
         `${this.name} 触发了安全验证，请到「平台账号」中处理浏览器验证后重试`,
         { kind: 'verification' },
@@ -291,6 +312,65 @@ export class BaseAdapter {
       throw new NeedsLoginError(`需要登录 ${this.name} 后才能继续，请先在「平台账号」完成登录`);
     }
     return info;
+  }
+
+  async handleVerification(page, error, control) {
+    throw error;
+  }
+
+  async waitForVerificationClearance(page, control = {}, options = {}) {
+    const timeoutMs = options.timeoutMs ?? 180000;
+    const readyCheck = options.readyCheck || null;
+    if (control?.visible === false) {
+      throw new NeedsAttentionError(
+        `${this.name} 要求安全验证，但当前浏览器窗口未显示。请在「系统设置」中开启「运行时显示浏览器」后重试`,
+        { kind: 'verification' },
+      );
+    }
+    const seconds = Math.round(timeoutMs / 1000);
+    control?.log?.(
+      `${this.name} 需要你在浏览器窗口中完成安全验证或恢复页面；任务会等待，完成后自动继续（最长等待 ${seconds} 秒）`,
+    );
+    await page.bringToFront().catch(() => {});
+    const startedAt = Date.now();
+    let lastReminderAt = startedAt;
+    let clearSince = null;
+    while (Date.now() - startedAt < timeoutMs) {
+      control?.throwIfCancelled?.();
+      if (page.isClosed()) {
+        throw new NeedsAttentionError(`${this.name} 浏览器页面已关闭，请重新打开后重试`, {
+          kind: 'verification',
+        });
+      }
+      await page.waitForTimeout(1000);
+      let info;
+      try {
+        info = await this.getPageInfo(page, 1);
+      } catch {
+        clearSince = null;
+        continue;
+      }
+      const blocked =
+        this.isVerificationInfo(info) || (readyCheck ? !readyCheck(info, page) : false);
+      if (blocked) {
+        clearSince = null;
+      } else {
+        if (clearSince === null) clearSince = Date.now();
+        if (Date.now() - clearSince >= 1000) {
+          control?.log?.(`${this.name} 页面已恢复，继续执行`);
+          return;
+        }
+      }
+      if (Date.now() - lastReminderAt >= 30000) {
+        lastReminderAt = Date.now();
+        control?.log?.(`${this.name} 仍在等待安全验证，请在浏览器窗口中完成验证…`);
+        await page.bringToFront().catch(() => {});
+      }
+    }
+    throw new NeedsAttentionError(
+      `等待 ${this.name} 安全验证超时，请在浏览器中完成验证后重试`,
+      { kind: 'verification' },
+    );
   }
 
   async hasBlockingLoginPrompt(page) {
@@ -362,7 +442,7 @@ export class BaseAdapter {
     await page.waitForTimeout(1200);
   }
 
-  async collect(page, { keyword, city, page: pageNumber }) {
+  async collect(page, { keyword, city, page: pageNumber }, control = {}) {
     const url = this.searchUrl({ keyword, city, page: pageNumber });
     try {
       await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 });
@@ -372,14 +452,34 @@ export class BaseAdapter {
       });
     }
     await page.waitForTimeout(1800);
-    await this.assertUsable(page);
-    await this.waitForSearchReady(page);
-    await this.assertUsable(page);
-    const raws = await this.extractJobs(page, { keyword, city });
-    if (!raws?.length) {
-      await this.assertNoLoginBarrier(page);
+    let verificationRounds = 0;
+    let transientRounds = 0;
+    for (let round = 0; round < 8; round += 1) {
+      control?.throwIfCancelled?.();
+      try {
+        await this.assertUsable(page);
+        await this.waitForSearchReady(page);
+        await this.assertUsable(page);
+        const raws = await this.extractJobs(page, { keyword, city });
+        if (!raws?.length) await this.assertNoLoginBarrier(page);
+        return (raws || [])
+          .map((raw) => this.toJob(raw, keyword, { sourceUrl: url }))
+          .filter(Boolean);
+      } catch (error) {
+        if (error?.kind === 'verification' && verificationRounds < 3) {
+          verificationRounds += 1;
+          await this.handleVerification(page, error, control);
+          continue;
+        }
+        if (error?.kind === 'site' && transientRounds < 3 && !page.isClosed()) {
+          transientRounds += 1;
+          await page.waitForTimeout(1000).catch(() => {});
+          continue;
+        }
+        throw error;
+      }
     }
-    return (raws || []).map((raw) => this.toJob(raw, keyword, { sourceUrl: url })).filter(Boolean);
+    throw new NeedsAttentionError(`${this.name} 搜索页未能稳定加载，请稍后重试`, { kind: 'site' });
   }
 
   searchUrl() {

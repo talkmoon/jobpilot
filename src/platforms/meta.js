@@ -7,7 +7,7 @@ export const PLATFORM_META = {
     short: 'BOSS',
     brand: '#0aa6a6',
     description: '先「立即沟通」，再发送招呼语',
-    hint: '以聊天沟通为主；如遇安全验证，请在打开的浏览器中手动完成。',
+    hint: '以聊天沟通为主；搜索时如遇安全验证，请在打开的浏览器中手动完成，任务会自动继续。',
     loginUrl: 'https://www.zhipin.com/web/user/?ka=header-login',
     homepage: 'https://www.zhipin.com/',
   },

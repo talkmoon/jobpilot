@@ -1395,7 +1395,7 @@ function renderOverview() {
     : '让下一份好工作，主动找到你';
   const copy =
     mode === 'auto'
-      ? 'JobPilot 会按你的关键词和期望搜索职位，再自动投递其中的匹配岗位；遇到安全验证时会停下来，等你处理。'
+      ? 'JobPilot 会按你的关键词和期望搜索职位，再自动投递其中的匹配岗位；BOSS直聘 搜索时遇到安全验证会暂停，等你在浏览器中完成后继续。'
       : 'JobPilot 会按你的关键词和期望搜索并筛选职位，所有投递都由你确认后才发出。';
   const enabledPlatforms = s.platforms.filter((platform) => platform.enabled);
   const platformChips = enabledPlatforms.length
@@ -1788,7 +1788,7 @@ function renderJobs() {
       <div class="info-icon">${icon('shield')}</div>
       <div>
         <strong>只投递你真正想去的职位</strong>
-        <p>搜索会按关键词、城市、薪资和排除词筛选。平台可能要求安全验证，遇到时工具会停下来并提示你手动处理。</p>
+        <p>搜索会按关键词、城市、薪资和排除词筛选。BOSS直聘 搜索时遇到安全验证会暂停并等待你在浏览器中完成，之后自动继续。</p>
       </div>
     </div>
     ${toolbar}

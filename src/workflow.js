@@ -169,13 +169,19 @@ export function createWorkflow({
       }
 
       let siteFailure = null;
+      const searchControl = {
+        log: ctx.log,
+        cancelled: () => ctx.cancelled(),
+        throwIfCancelled: () => ctx.throwIfCancelled(),
+        visible: !browserManager.isHeadless?.(platformId),
+      };
       for (const [index, item] of plan.entries()) {
         if (ctx.cancelled()) break;
         try {
           ctx.log(
             `${adapter.name}：搜索「${item.keyword}」${item.city ? ` · ${item.city}` : ''} · 第 ${item.page} 页`,
           );
-          const jobs = await adapter.collect(page, item);
+          const jobs = await adapter.collect(page, item, searchControl);
           let matchedInPage = 0;
           let addedInPage = 0;
           let updatedInPage = 0;
