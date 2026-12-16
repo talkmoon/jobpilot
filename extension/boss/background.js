@@ -170,7 +170,7 @@ async function handleCommand(envelope) {
     });
     return;
   }
-  if (!command || command.type !== 'boss.search') {
+  if (!command || !['boss.search', 'boss.inspect', 'boss.apply'].includes(command.type)) {
     sendSocket({
       type: 'result',
       id,
@@ -182,13 +182,17 @@ async function handleCommand(envelope) {
   const context = { id, cancelled: false };
   current = context;
   try {
-    const result = await runBossSearch(command, context);
+    let result;
+    if (command.type === 'boss.inspect') result = await runBossInspect(command, context);
+    else if (command.type === 'boss.apply') result = await runBossApply(command, context);
+    else result = await runBossSearch(command, context);
     if (!context.cancelled) {
       sendSocket({
         type: 'result',
         id,
         ok: true,
-        result: { jobs: result.jobs, finalUrl: result.finalUrl },
+        result:
+          command.type === 'boss.search' ? { jobs: result.jobs, finalUrl: result.finalUrl } : result,
       });
     }
   } catch (error) {
@@ -199,7 +203,7 @@ async function handleCommand(envelope) {
         ok: false,
         error: {
           kind: error?.kind || 'site',
-          message: String(error?.message || error || 'BOSS 搜索失败'),
+          message: String(error?.message || error || 'BOSS 操作失败'),
         },
       });
     }
@@ -308,6 +312,393 @@ async function runBossSearch(command, context) {
     throw extensionError('verification', 'BOSS直聘 页面持续被重定向，未能进入搜索结果页，请稍后重试');
   }
   throw extensionError('site', '等待 BOSS直聘 搜索结果加载超时，请稍后重试');
+}
+
+async function runBossInspect(command, context) {
+  const timeoutMs = Number(command.timeoutMs) > 0 ? Number(command.timeoutMs) : 30000;
+  const tab = await getBossTab();
+  sendSocket({ type: 'status', id: context.id, message: '正在打开 BOSS直聘 职位页面…' });
+  await chrome.tabs.update(tab.id, { url: command.url, active: true });
+  await focusWindow(tab.windowId);
+  await sleep(1200);
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < timeoutMs) {
+    if (context.cancelled) throw extensionError('cancelled', '任务已取消');
+    let tabNow;
+    try {
+      tabNow = await chrome.tabs.get(tab.id);
+    } catch {
+      throw extensionError('site', 'BOSS 浏览器页面已关闭');
+    }
+    if (tabNow.status === 'complete') {
+      const inspection = await sendToTab(tab.id, { type: 'JOBPILOT_BOSS_INSPECT' });
+      if (inspection) return inspection;
+    }
+    await sleep(500);
+  }
+  throw extensionError('site', '读取 BOSS直聘 页面信息超时');
+}
+
+function isBossChatUrl(value) {
+  try {
+    const url = new URL(value);
+    return url.hostname.endsWith('zhipin.com') && /^\/web\/geek\/chat(?:\/|$)/.test(url.pathname);
+  } catch {
+    return false;
+  }
+}
+
+function isChallengeUrl(value) {
+  try {
+    const url = new URL(value);
+    if (!url.hostname.endsWith('zhipin.com')) return false;
+    return (
+      /(?:verify|captcha|security[-_]?check|passport|login)/i.test(
+        `${url.pathname}${url.search}`,
+      ) || /^\/web\/user(?:\/|$)/.test(url.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function runBossApply(command, context) {
+  const timeoutMs = Number(command.timeoutMs) > 0 ? Number(command.timeoutMs) : 180000;
+  const deadline = Date.now() + timeoutMs;
+  const greeting = String(command.greeting || '').trim();
+  const tab = await getBossTab();
+  let lastStatus = '';
+  const status = (text) => {
+    if (text === lastStatus) return;
+    lastStatus = text;
+    sendSocket({ type: 'status', id: context.id, message: text });
+  };
+  let loginCount = 0;
+
+  status('正在打开 BOSS直聘 职位详情页…');
+  await chrome.tabs.update(tab.id, { url: command.url, active: true });
+  await focusWindow(tab.windowId);
+
+  let detailState = null;
+  let applyButton = null;
+  let detailDeadline = Date.now() + 45000;
+  while (Date.now() < Math.min(deadline, detailDeadline)) {
+    if (context.cancelled) throw extensionError('cancelled', '任务已取消');
+    let tabNow;
+    try {
+      tabNow = await chrome.tabs.get(tab.id);
+    } catch {
+      throw extensionError('site', 'BOSS 浏览器页面已关闭，请重新开始投递');
+    }
+    if (tabNow.status === 'complete') {
+      const state = await sendToTab(tab.id, { type: 'JOBPILOT_BOSS_APPLY_STATE' });
+      if (state) {
+        detailState = state;
+        if (state.verification) {
+          detailDeadline = deadline;
+          status('页面要求完成安全验证，请在浏览器窗口中手动完成，完成后会自动继续');
+          await focusWindow(tabNow.windowId);
+          loginCount = 0;
+          await sleep(700);
+          continue;
+        }
+        if (state.login) {
+          loginCount += 1;
+          if (loginCount >= 2) {
+            throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+          }
+          await sleep(700);
+          continue;
+        }
+        loginCount = 0;
+        if (state.onJobDetail && state.alreadyApplied) {
+          return {
+            status: 'already',
+            message: '页面显示已沟通过，未重复发起沟通',
+            greetingSent: false,
+          };
+        }
+        if (state.onJobDetail && state.ready && state.applyButton) {
+          applyButton = state.applyButton;
+          break;
+        }
+        if (!state.onJobDetail) status('页面被平台临时重定向，正在等待职位详情页…');
+        else status('已进入职位详情页，正在等待「立即沟通」按钮…');
+      }
+    }
+    await sleep(700);
+  }
+  if (!applyButton) {
+    if (detailState?.verification) {
+      throw extensionError('verification', '等待 BOSS直聘 安全验证超时，请在浏览器中完成验证后重试');
+    }
+    throw extensionError(
+      'job',
+      '未找到「立即沟通」按钮，可能是平台改版、职位已下线或当前页面不是职位详情页',
+    );
+  }
+
+  await sleep(900);
+  const tabsBefore = await chrome.tabs.query({});
+  const beforeIds = new Set(tabsBefore.map((item) => item.id));
+  status('已找到「立即沟通」，正在发起沟通…');
+  const clickResult = await sendToTab(tab.id, { type: 'JOBPILOT_BOSS_APPLY_CLICK' });
+  if (!clickResult?.clicked) {
+    if (clickResult?.alreadyApplied) {
+      return {
+        status: 'already',
+        message: '页面显示已沟通过，未重复发起沟通',
+        greetingSent: false,
+      };
+    }
+    if (clickResult?.state?.verification) {
+      throw extensionError('verification', 'BOSS直聘 需要完成安全验证后才能投递，请在浏览器中处理后重试');
+    }
+    if (clickResult?.state?.login) {
+      throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+    }
+    throw extensionError(
+      'job',
+      clickResult?.error
+        ? `点击「立即沟通」失败：${clickResult.error}`
+        : '未找到「立即沟通」按钮，可能是平台改版或该职位暂不支持',
+    );
+  }
+  let redirectUrl = '';
+  try {
+    if (clickResult.button?.redirectUrl) {
+      redirectUrl = new URL(clickResult.button.redirectUrl, 'https://www.zhipin.com').toString();
+    }
+  } catch {
+    redirectUrl = '';
+  }
+
+  let chatTabId = null;
+  let chatTab = null;
+  let fallbackAt = Date.now() + 8000;
+  let sawVerification = false;
+  while (Date.now() < deadline) {
+    if (context.cancelled) throw extensionError('cancelled', '任务已取消');
+    if (Number.isFinite(fallbackAt) && Date.now() >= fallbackAt && redirectUrl) {
+      status('聊天窗口未自动弹出，正在打开 BOSS直聘 聊天页…');
+      await chrome.tabs.update(tab.id, { url: redirectUrl, active: true });
+      await focusWindow(tab.windowId);
+      chatTabId = tab.id;
+      chatTab = await chrome.tabs.get(tab.id).catch(() => null);
+      break;
+    }
+    let currentTab;
+    try {
+      currentTab = await chrome.tabs.get(tab.id);
+    } catch {
+      throw extensionError('job', 'BOSS 浏览器页面已关闭');
+    }
+    const currentUrl = currentTab.url || currentTab.pendingUrl || '';
+    if (isBossChatUrl(currentUrl) || isChallengeUrl(currentUrl)) {
+      chatTabId = tab.id;
+      chatTab = currentTab;
+      break;
+    }
+    const tabs = await chrome.tabs.query({});
+    const newTabs = tabs.filter((item) => !beforeIds.has(item.id));
+    const newChat = newTabs.find((item) => isBossChatUrl(item.url || item.pendingUrl || ''));
+    if (newChat) {
+      chatTabId = newChat.id;
+      chatTab = newChat;
+      break;
+    }
+    const newChallenge = newTabs.find((item) => isChallengeUrl(item.url || item.pendingUrl || ''));
+    if (newChallenge) {
+      chatTabId = newChallenge.id;
+      chatTab = newChallenge;
+      break;
+    }
+    if (currentTab.status === 'complete') {
+      const pageState = await sendToTab(tab.id, { type: 'JOBPILOT_BOSS_CHAT_STATE' });
+      if (pageState?.verification) {
+        sawVerification = true;
+        fallbackAt = Infinity;
+        status('页面要求完成安全验证，请在浏览器窗口中手动完成，完成后会自动继续');
+        await focusWindow(currentTab.windowId);
+        loginCount = 0;
+        await sleep(700);
+        continue;
+      }
+      if (sawVerification && !pageState?.verification) {
+        sawVerification = false;
+        fallbackAt = Date.now() + 4000;
+      }
+      if (pageState?.login) {
+        loginCount += 1;
+        if (loginCount >= 2) {
+          throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+        }
+        await sleep(700);
+        continue;
+      }
+    }
+    await sleep(300);
+  }
+  if (!chatTabId) {
+    if (detailState?.verification || sawVerification) {
+      throw extensionError('verification', '等待 BOSS直聘 安全验证超时，请在浏览器中完成验证后重试');
+    }
+    throw extensionError(
+      'job',
+      '已点击「立即沟通」，但未检测到沟通窗口，请在浏览器中手动确认',
+    );
+  }
+
+  try {
+    await chrome.tabs.update(chatTabId, { active: true });
+  } catch {
+    // 标签页可能已经关闭。
+  }
+  await focusWindow(chatTab?.windowId);
+  status('正在等待 BOSS直聘 聊天窗口加载…');
+
+  let chatState = null;
+  let sendAttempts = 0;
+  let lastSendAttemptAt = 0;
+  let sendFinishedAt = 0;
+  let chatLikeSince = 0;
+  let notFriendSince = 0;
+  let chatWaitDeadline = Date.now() + 45000;
+  loginCount = 0;
+  while (Date.now() < Math.min(deadline, chatWaitDeadline)) {
+    if (context.cancelled) throw extensionError('cancelled', '任务已取消');
+    let chatTabNow;
+    try {
+      chatTabNow = await chrome.tabs.get(chatTabId);
+    } catch {
+      throw extensionError('job', 'BOSS直聘 聊天窗口已关闭，请重新投递');
+    }
+    if (chatTabNow.status === 'complete') {
+      const state = await sendToTab(chatTabId, { type: 'JOBPILOT_BOSS_CHAT_STATE' });
+      if (state) {
+        chatState = state;
+        if (state.verification) {
+          chatWaitDeadline = deadline;
+          status('页面要求完成安全验证，请在浏览器窗口中手动完成，完成后会自动继续');
+          await focusWindow(chatTabNow.windowId);
+          loginCount = 0;
+          chatLikeSince = 0;
+          notFriendSince = 0;
+          await sleep(700);
+          continue;
+        }
+        if (state.login) {
+          loginCount += 1;
+          if (loginCount >= 2) {
+            throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+          }
+          await sleep(700);
+          continue;
+        }
+        loginCount = 0;
+        if (state.notFriend) {
+          if (!notFriendSince) notFriendSince = Date.now();
+          if (Date.now() - notFriendSince > 4000) {
+            throw extensionError(
+              'job',
+              'BOSS直聘 提示“该 BOSS 不在好友列表，无法沟通”。可能未成功发起沟通，请重新投递或到浏览器中手动点击「立即沟通」',
+            );
+          }
+          status('正在等待 BOSS直聘 建立沟通…');
+          await sleep(700);
+          continue;
+        }
+        notFriendSince = 0;
+        chatLikeSince ||= state.chatLike ? Date.now() : 0;
+        if (
+          state.inputAvailable &&
+          sendAttempts < 2 &&
+          Date.now() - lastSendAttemptAt > 1000
+        ) {
+          sendAttempts += 1;
+          lastSendAttemptAt = Date.now();
+          status('正在发送招呼语…');
+          const result = await sendToTab(chatTabId, {
+            type: 'JOBPILOT_BOSS_SEND_GREETING',
+            greeting,
+          });
+          if (result?.sent) {
+            if (result.state?.verification) {
+              throw extensionError(
+                'verification',
+                'BOSS直聘 发送招呼语时要求安全验证，请在浏览器中完成验证后重试',
+              );
+            }
+            if (result.state?.login) {
+              throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+            }
+            if (result.state?.notFriend) {
+              throw extensionError(
+                'job',
+                'BOSS直聘 提示“该 BOSS 不在好友列表，无法沟通”，请重新投递或手动处理',
+              );
+            }
+            return { status: 'applied', message: '已发起沟通并发送招呼语', greetingSent: true };
+          }
+          if (result?.notFriend || result?.state?.notFriend) {
+            throw extensionError(
+              'job',
+              'BOSS直聘 提示“该 BOSS 不在好友列表，无法沟通”，请重新投递或手动处理',
+            );
+          }
+          if (result?.state?.verification) {
+            throw extensionError(
+              'verification',
+              'BOSS直聘 发送招呼语时要求安全验证，请在浏览器中完成验证后重试',
+            );
+          }
+          if (result?.state?.login) {
+            throw extensionError('login', 'BOSS直聘 需要登录后才能继续，请先在浏览器中完成登录');
+          }
+          if (result?.inputNotFilled) status('未能写入招呼语，正在重试…');
+          else if (result?.noInput) status('未检测到招呼语输入框，正在继续等待…');
+          if (sendAttempts >= 2) sendFinishedAt = Date.now();
+        }
+        if (sendAttempts >= 2 && sendFinishedAt && Date.now() - sendFinishedAt > 5000) {
+          return {
+            status: 'applied',
+            message: '已发起沟通（发送招呼语未确认）',
+            greetingSent: false,
+          };
+        }
+        if (
+          state.chatLike &&
+          !state.inputAvailable &&
+          chatLikeSince &&
+          Date.now() - chatLikeSince > 20000
+        ) {
+          return {
+            status: 'applied',
+            message: '已发起沟通（未检测到招呼语输入框）',
+            greetingSent: false,
+          };
+        }
+        if (!state.chatLike) status('正在等待 BOSS直聘 聊天窗口加载…');
+      } else {
+        status('正在等待 BOSS直聘 聊天窗口加载…');
+      }
+    }
+    await sleep(700);
+  }
+  if (sawVerification || chatState?.verification) {
+    throw extensionError('verification', '等待 BOSS直聘 安全验证超时，请在浏览器中完成验证后重试');
+  }
+  if (chatState?.chatLike) {
+    return {
+      status: 'applied',
+      message: '已发起沟通（未确认招呼语是否发送）',
+      greetingSent: false,
+    };
+  }
+  throw extensionError(
+    'job',
+    '已点击「立即沟通」，但未检测到聊天窗口，请在浏览器中手动确认',
+  );
 }
 
 async function start() {

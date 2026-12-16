@@ -118,21 +118,28 @@ export class BossExtensionBridge extends EventEmitter {
     if (!this.active || this.active.id !== message.id) return;
     const active = this.active;
     this.clearActive();
+    const result =
+      message.result && typeof message.result === 'object' ? message.result : {};
     if (message.ok) {
-      active.resolve({
-        jobs: Array.isArray(message.result?.jobs) ? message.result.jobs : [],
-        finalUrl: String(message.result?.finalUrl || ''),
-      });
+      if (active.type === 'boss.search') {
+        active.resolve({
+          jobs: Array.isArray(result.jobs) ? result.jobs : [],
+          finalUrl: String(result.finalUrl || ''),
+        });
+      } else {
+        active.resolve(result);
+      }
       return;
     }
     const kind = message.error?.kind || 'site';
-    const text = String(message.error?.message || 'BOSS直聘 搜索失败').slice(0, 600);
+    const defaultMessage = active.type === 'boss.apply' ? 'BOSS直聘 投递失败' : 'BOSS直聘 搜索失败';
+    const text = String(message.error?.message || defaultMessage).slice(0, 600);
     if (kind === 'login') {
       active.reject(new NeedsLoginError(text));
     } else {
       active.reject(
         new NeedsAttentionError(text, {
-          kind: kind === 'verification' ? 'verification' : 'site',
+          kind: kind === 'verification' ? 'verification' : kind === 'job' ? 'job' : 'site',
         }),
       );
     }
@@ -182,14 +189,14 @@ export class BossExtensionBridge extends EventEmitter {
     });
   }
 
-  search({
-    url,
-    keyword = '',
-    city = '',
-    page = 1,
+  runCommand({
+    type,
+    payload,
     log,
     throwIfCancelled,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    timeoutMessage = '等待 BOSS直聘 返回结果超时，请稍后重试',
+    sendErrorMessage = '无法向 BOSS 浏览器助手发送任务，请重启 BOSS 浏览器后重试',
   }) {
     if (this.active) {
       throw new UserFacingError('BOSS 浏览器正在执行上一条任务，请稍后再试');
@@ -206,11 +213,14 @@ export class BossExtensionBridge extends EventEmitter {
     return new Promise((resolve, reject) => {
       const active = {
         id,
+        type,
         ws: client.ws,
         resolve,
         reject,
         log,
         throwIfCancelled,
+        timeoutMessage,
+        sendErrorMessage,
         timer: null,
         cancelTimer: null,
       };
@@ -219,7 +229,7 @@ export class BossExtensionBridge extends EventEmitter {
         if (this.active !== active) return;
         this.clearActive();
         this.send(client.ws, { type: 'cancel', id });
-        reject(new NeedsAttentionError('等待 BOSS直聘 返回搜索结果超时，请稍后重试', { kind: 'site' }));
+        reject(new NeedsAttentionError(timeoutMessage, { kind: 'site' }));
       }, timeoutMs);
       if (typeof throwIfCancelled === 'function') {
         active.cancelTimer = setInterval(() => {
@@ -237,18 +247,53 @@ export class BossExtensionBridge extends EventEmitter {
         type: 'command',
         id,
         command: {
-          type: 'boss.search',
-          url,
-          keyword,
-          city,
-          page,
+          type,
+          ...payload,
           timeoutMs: EXTENSION_TIMEOUT_MS,
         },
       });
       if (!sent) {
         this.clearActive();
-        reject(new NeedsAttentionError('无法向 BOSS 浏览器助手发送搜索任务，请重启 BOSS 浏览器后重试', { kind: 'site' }));
+        reject(new NeedsAttentionError(sendErrorMessage, { kind: 'site' }));
       }
+    });
+  }
+
+  search({
+    url,
+    keyword = '',
+    city = '',
+    page = 1,
+    log,
+    throwIfCancelled,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  }) {
+    return this.runCommand({
+      type: 'boss.search',
+      payload: { url, keyword, city, page },
+      log,
+      throwIfCancelled,
+      timeoutMs,
+      timeoutMessage: '等待 BOSS直聘 返回搜索结果超时，请稍后重试',
+      sendErrorMessage: '无法向 BOSS 浏览器助手发送搜索任务，请重启 BOSS 浏览器后重试',
+    });
+  }
+
+  apply({
+    url,
+    greeting = '',
+    log,
+    throwIfCancelled,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+  }) {
+    return this.runCommand({
+      type: 'boss.apply',
+      payload: { url, greeting },
+      log,
+      throwIfCancelled,
+      timeoutMs,
+      timeoutMessage: '等待 BOSS直聘 返回投递结果超时，请稍后重试',
+      sendErrorMessage: '无法向 BOSS 浏览器助手发送投递任务，请重启 BOSS 浏览器后重试',
     });
   }
 

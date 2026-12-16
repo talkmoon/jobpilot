@@ -1084,7 +1084,7 @@ async function openBossBrowser() {
   toast(
     result.reused
       ? '已切换到 BOSS 专用 Chrome 窗口'
-      : '已打开 BOSS 专用 Chrome 窗口；请在地址栏输入 chrome://extensions 安装扩展',
+      : '已打开 BOSS 专用 Chrome 窗口；如果扩展尚未加载，请按 BOSS 卡片提示安装',
     'info',
   );
   await refreshState({ silent: true });
@@ -1413,7 +1413,7 @@ function renderOverview() {
     : '让下一份好工作，主动找到你';
   const copy =
     mode === 'auto'
-      ? 'JobPilot 会按你的关键词和期望搜索职位，再自动投递其中的匹配岗位；BOSS直聘 搜索时遇到安全验证会暂停，等你在浏览器中完成后继续。'
+      ? 'JobPilot 会按你的关键词和期望搜索职位，再自动投递其中的匹配岗位；BOSS直聘 搜索和投递时遇到安全验证会暂停，等你在浏览器中完成后继续。'
       : 'JobPilot 会按你的关键词和期望搜索并筛选职位，所有投递都由你确认后才发出。';
   const enabledPlatforms = s.platforms.filter((platform) => platform.enabled);
   const platformChips = enabledPlatforms.length
@@ -1806,7 +1806,7 @@ function renderJobs() {
       <div class="info-icon">${icon('shield')}</div>
       <div>
         <strong>只投递你真正想去的职位</strong>
-        <p>搜索会按关键词、城市、薪资和排除词筛选。BOSS直聘 搜索时遇到安全验证会暂停并等待你在浏览器中完成，之后自动继续。</p>
+        <p>搜索会按关键词、城市、薪资和排除词筛选。BOSS直聘 搜索和投递时遇到安全验证会暂停并等待你在浏览器中完成，之后自动继续。</p>
       </div>
     </div>
     ${toolbar}
@@ -1944,7 +1944,7 @@ function renderPlatforms() {
             ${icon('alert')}
             <div>
               <strong>BOSS 浏览器助手未连接。</strong>
-              BOSS直聘 的搜索需要通过浏览器助手扩展执行。如果尚未安装：<br />
+              BOSS直聘 的搜索和投递需要通过浏览器助手扩展执行。如果尚未安装：<br />
               1. 点击下方按钮打开 BOSS 专用 Chrome；<br />
               2. 在地址栏输入 <strong>chrome://extensions</strong> 并回车；<br />
               3. 开启「开发者模式」，点击「加载已解压的扩展程序」，选择下面的目录（只需安装一次）。
@@ -1979,7 +1979,7 @@ function renderPlatforms() {
         platform.id === 'boss' && state.bossExtension?.connected ? ' BOSS 浏览器助手已连接。' : '';
       const followupNote =
         platform.id === 'boss'
-          ? '登录状态由你手动确认；确认后窗口会保持打开，BOSS直聘 搜索会通过浏览器助手扩展在该窗口中执行，任务运行期间请不要手动关闭它。'
+          ? '登录状态由你手动确认；确认后窗口会保持打开，BOSS直聘 的搜索和投递会通过浏览器助手扩展在该窗口中执行，任务运行期间请不要手动关闭它。'
           : '登录状态由你手动确认；确认后工具会接管这个浏览器窗口并用于后续任务，任务运行期间请不要手动关闭它。';
       return `<section class="card card-pad platform-card">
         <div class="platform-head">

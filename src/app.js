@@ -144,7 +144,7 @@ export function createApp({ runtime }) {
       logs: task.logs.slice(-200),
     }));
     return {
-      app: { name: 'JobPilot', version: '0.2.0' },
+    app: { name: 'JobPilot', version: '0.3.0' },
       profile: publicProfile(data.profile),
       preferences: data.preferences,
       defaults: { greetingTemplate: DEFAULT_GREETING, greetingVariables: GREETING_VARIABLES },

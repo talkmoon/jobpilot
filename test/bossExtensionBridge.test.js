@@ -103,6 +103,64 @@ test('BOSS extension bridge maps extension error kinds to JobPilot errors', asyn
   );
 });
 
+test('BOSS extension bridge dispatches apply commands and returns the apply result', async (t) => {
+  const { bridge, server } = await startBridge(t);
+  const ws = await connectClient(bridge, server, t);
+  let command = null;
+  ws.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    if (message.type !== 'command') return;
+    command = message;
+    ws.send(
+      JSON.stringify({
+        type: 'result',
+        id: message.id,
+        ok: true,
+        result: { status: 'applied', message: '已发起沟通并发送招呼语', greetingSent: true },
+      }),
+    );
+  });
+  const result = await bridge.apply({
+    url: 'https://www.zhipin.com/job_detail/apply-1.html',
+    greeting: '你好，我想了解一下这个职位。',
+    throwIfCancelled: () => {},
+  });
+  assert.equal(command.command.type, 'boss.apply');
+  assert.equal(command.command.url, 'https://www.zhipin.com/job_detail/apply-1.html');
+  assert.equal(command.command.greeting, '你好，我想了解一下这个职位。');
+  assert.equal(result.status, 'applied');
+  assert.equal(result.greetingSent, true);
+});
+
+test('BOSS extension bridge preserves job-level apply errors', async (t) => {
+  const { bridge, server } = await startBridge(t);
+  const ws = await connectClient(bridge, server, t);
+  ws.on('message', (data) => {
+    const message = JSON.parse(String(data));
+    if (message.type !== 'command') return;
+    ws.send(
+      JSON.stringify({
+        type: 'result',
+        id: message.id,
+        ok: false,
+        error: { kind: 'job', message: '未找到「立即沟通」按钮' },
+      }),
+    );
+  });
+  await assert.rejects(
+    () =>
+      bridge.apply({
+        url: 'https://www.zhipin.com/job_detail/apply-1.html',
+        greeting: '你好',
+        throwIfCancelled: () => {},
+      }),
+    (error) =>
+      error instanceof NeedsAttentionError &&
+      error.kind === 'job' &&
+      /立即沟通/.test(error.message),
+  );
+});
+
 test('BOSS extension bridge reports connection instructions while no extension is connected', async (t) => {
   const { bridge } = await startBridge(t);
   await assert.rejects(

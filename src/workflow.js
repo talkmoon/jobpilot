@@ -80,6 +80,17 @@ export function createWorkflow({
     return plan;
   }
 
+  async function prepareBossExtension(ctx, adapter) {
+    if (store.data.platforms.boss?.loggedIn !== 'confirmed') {
+      throw new NeedsLoginError('需要先在「平台账号」完成 BOSS直聘 登录确认');
+    }
+    await browserManager.ensureBossBrowser?.();
+    if (!bossExtensionBridge.isConnected()) {
+      ctx.log(`${adapter.name}：正在连接 BOSS 浏览器助手…`);
+      await bossExtensionBridge.waitForConnection(15000);
+    }
+  }
+
   function pruneJobs() {
     if (store.data.jobs.length <= MAX_STORED_JOBS) return;
     const newJobs = store.data.jobs.filter((job) => job.status === 'new');
@@ -162,14 +173,7 @@ export function createWorkflow({
       let page = null;
       if (useBossExtension) {
         try {
-          if (store.data.platforms.boss?.loggedIn !== 'confirmed') {
-            throw new NeedsLoginError('需要先在「平台账号」完成 BOSS直聘 登录确认');
-          }
-          await browserManager.ensureBossBrowser?.();
-          if (!bossExtensionBridge.isConnected()) {
-            ctx.log(`${adapter.name}：正在连接 BOSS 浏览器助手…`);
-            await bossExtensionBridge.waitForConnection(15000);
-          }
+          await prepareBossExtension(ctx, adapter);
         } catch (error) {
           markPlatformError(platformId, error);
           ctx.log(`${adapter.name}：${error.message}`);
@@ -389,14 +393,26 @@ export function createWorkflow({
         ctx.log(`今日自动投递已达上限（${current.dailyLimit} 个），停止本次自动投递`);
         break;
       }
-      let page;
-      try {
-        page = await browserManager.page(platformId, { headless: !current.showBrowser });
-      } catch (error) {
-        markPlatformError(platformId, error);
-        ctx.log(`${adapter.name}：${error.message}`);
-        launchErrors.push(error);
-        continue;
+      const useBossExtension = platformId === 'boss' && Boolean(bossExtensionBridge);
+      let page = null;
+      if (useBossExtension) {
+        try {
+          await prepareBossExtension(ctx, adapter);
+        } catch (error) {
+          markPlatformError(platformId, error);
+          ctx.log(`${adapter.name}：${error.message}`);
+          launchErrors.push(error);
+          continue;
+        }
+      } else {
+        try {
+          page = await browserManager.page(platformId, { headless: !current.showBrowser });
+        } catch (error) {
+          markPlatformError(platformId, error);
+          ctx.log(`${adapter.name}：${error.message}`);
+          launchErrors.push(error);
+          continue;
+        }
       }
 
       let stopPlatform = false;
@@ -425,7 +441,22 @@ export function createWorkflow({
         };
         try {
           stats.attempted += 1;
-          const result = await adapter.apply(page, job, adapterContext);
+          let result;
+          if (useBossExtension) {
+            if (!job.url) {
+              throw new NeedsAttentionError('该职位缺少链接，无法在 BOSS 浏览器中打开', {
+                kind: 'job',
+              });
+            }
+            result = await bossExtensionBridge.apply({
+              url: job.url,
+              greeting: adapterContext.greeting,
+              log: (text) => ctx.log(`${adapter.name}：${text}`),
+              throwIfCancelled: () => ctx.throwIfCancelled(),
+            });
+          } else {
+            result = await adapter.apply(page, job, adapterContext);
+          }
           const successStatus = result.status === 'already' ? 'already' : 'applied';
           job.status = 'applied';
           addApplication(job, {
@@ -473,10 +504,10 @@ export function createWorkflow({
       `投递完成：成功 ${stats.applied} 个，此前已投递 ${stats.already} 个，需处理 ${stats.needsAttention} 个，失败 ${stats.failed} 个`,
     );
     if (stats.attempted > 0 && stats.applied + stats.already === 0 && stats.needsAttention > 0) {
-      throw new NeedsAttentionError(firstSiteMessage || '本次投递没有成功，请查看任务日志和截图');
+      throw new NeedsAttentionError(firstSiteMessage || '本次投递没有成功，请查看任务日志');
     }
     if (stats.attempted > 0 && stats.applied + stats.already === 0 && stats.failed > 0) {
-      throw new Error('本次投递全部失败，请查看任务日志和截图');
+      throw new Error('本次投递全部失败，请查看任务日志');
     }
     if (stats.attempted === 0 && launchErrors.length === orderedGroups.length && orderedGroups.length > 0) {
       throw launchErrors[0];

@@ -184,6 +184,69 @@ test('runSearchTask routes BOSS search through the browser extension bridge', as
   }
 });
 
+test('runApplyTask routes BOSS apply through the browser extension bridge', async () => {
+  let ensureBrowserCalls = 0;
+  let playwrightPageCalls = 0;
+  const applyCalls = [];
+  const bridge = {
+    isConnected: () => true,
+    waitForConnection: async () => true,
+    async apply(options) {
+      applyCalls.push(options);
+      return {
+        status: 'applied',
+        message: '已发起沟通并发送招呼语',
+        greetingSent: true,
+      };
+    },
+  };
+  const { dir, store, workflow } = setup({
+    preferences: { keywords: ['前端开发'], cities: ['西安'], platforms: ['boss'] },
+    platformAdapters: { boss: new BossAdapter() },
+    bossExtensionBridge: bridge,
+    browserManager: {
+      async ensureBossBrowser() {
+        ensureBrowserCalls += 1;
+      },
+      async page() {
+        playwrightPageCalls += 1;
+        throw new Error('BOSS 投递不应启动 Playwright 页面');
+      },
+    },
+  });
+  try {
+    store.data.platforms.boss.loggedIn = 'confirmed';
+    store.data.jobs.push({
+      ...makeJob('abc123', {
+        id: 'boss:abc123',
+        platform: 'boss',
+        externalId: 'abc123',
+        url: 'https://www.zhipin.com/job_detail/abc123.html',
+        status: 'new',
+        matchScore: 90,
+        discoveredAt: new Date().toISOString(),
+        lastSeenAt: new Date().toISOString(),
+      }),
+    });
+    store.save();
+    const result = await workflow.runApplyTask(makeContext(), {
+      jobIds: ['boss:abc123'],
+      allowRetry: false,
+    });
+    assert.equal(ensureBrowserCalls, 1);
+    assert.equal(playwrightPageCalls, 0);
+    assert.equal(applyCalls.length, 1);
+    assert.equal(applyCalls[0].url, 'https://www.zhipin.com/job_detail/abc123.html');
+    assert.ok(applyCalls[0].greeting.includes('张三'));
+    assert.equal(result.applied, 1);
+    assert.equal(store.data.jobs.find((job) => job.id === 'boss:abc123').status, 'applied');
+    assert.equal(store.data.applications.at(-1).status, 'applied');
+    assert.equal(store.data.applications.at(-1).greetingSent, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('runAutopilot in confirmation mode only searches', async () => {
   let applyCalls = 0;
   const { dir, store, workflow } = setup({

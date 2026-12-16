@@ -7,7 +7,7 @@ export const PLATFORM_META = {
     short: 'BOSS',
     brand: '#0aa6a6',
     description: '先「立即沟通」，再发送招呼语',
-    hint: '搜索由 BOSS 专用 Chrome 中的 JobPilot 浏览器助手执行；如遇安全验证，请在浏览器中手动完成。',
+    hint: '搜索和投递由 BOSS 专用 Chrome 中的 JobPilot 浏览器助手执行；如遇安全验证，请在浏览器中手动完成。',
     loginUrl: 'https://www.zhipin.com/web/user/?ka=header-login',
     homepage: 'https://www.zhipin.com/',
   },
