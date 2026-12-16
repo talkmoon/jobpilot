@@ -1,8 +1,15 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { chromium } from 'playwright';
 import { UserFacingError } from './errors.js';
 import { PLATFORM_META } from './platforms/meta.js';
+import { sleep } from './utils.js';
+
+const KEEP_ALIVE_PAGE_URL = `data:text/html;charset=utf-8,${encodeURIComponent(
+  '<!doctype html><html><head><meta charset="utf-8"><title>JobPilot 登录会话</title></head><body style="margin:0;font-family:Segoe UI,Microsoft YaHei,sans-serif;background:#0f201a;color:#eafff6;display:grid;place-items:center;min-height:100vh"><div style="max-width:560px;padding:32px;text-align:center"><h1 style="font-size:24px">登录会话已连接到 JobPilot</h1><p style="line-height:1.8;color:#b9d4c9">这个 Chrome 窗口会保留登录状态，并在你开始搜索或投递时被复用。<br>任务运行期间请不要关闭这个窗口。</p></div></body></html>',
+)}`;
 
 function isMissingBrowserError(error) {
   return /(?:Chromium distribution .* is not found|Executable doesn't exist|spawn ENOENT|not found at)/i.test(
@@ -24,35 +31,160 @@ function describeLaunchError(error) {
   return `浏览器启动失败：${message.slice(0, 240)}`;
 }
 
+function resolveBrowserExecutable() {
+  const explicit = process.env.JOBPILOT_BROWSER_PATH;
+  if (explicit && fs.existsSync(explicit)) return explicit;
+
+  const channel = process.env.JOBPILOT_CHANNEL;
+  if (channel === 'chromium') {
+    try {
+      const bundled = chromium.executablePath();
+      if (bundled && fs.existsSync(bundled)) return bundled;
+    } catch {
+      // 继续尝试系统 Chrome。
+    }
+  }
+
+  const candidates = [];
+  if (process.platform === 'win32') {
+    for (const envName of ['PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA']) {
+      const base = process.env[envName];
+      if (base) candidates.push(path.join(base, 'Google', 'Chrome', 'Application', 'chrome.exe'));
+    }
+  } else if (process.platform === 'darwin') {
+    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome');
+    candidates.push(path.join(os.homedir(), 'Applications', 'Google Chrome.app', 'Contents', 'MacOS', 'Google Chrome'));
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+      '/snap/bin/chromium',
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  try {
+    const bundled = chromium.executablePath();
+    if (bundled && fs.existsSync(bundled)) return bundled;
+  } catch {
+    // 没有可用的打包浏览器。
+  }
+  return '';
+}
+
+function runCommand(file, args, timeoutMs = 10000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok, code = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, code });
+    };
+    let child;
+    try {
+      child = spawn(file, args, { stdio: 'ignore', windowsHide: true });
+    } catch {
+      resolve({ ok: false, code: null });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+        // 忽略清理失败。
+      }
+      finish(false, null);
+    }, timeoutMs);
+    child.once('error', () => finish(false, null));
+    child.once('exit', (code) => finish(code === 0, code));
+  });
+}
+
+function waitForProcessExit(child, timeoutMs) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (exited) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off('exit', onExit);
+      resolve(exited);
+    };
+    const onExit = () => finish(true);
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    child.once('exit', onExit);
+  });
+}
+
+async function waitForDevToolsPort(portFile, child, timeoutMs = 15000) {
+  let spawnError = null;
+  const onError = (error) => {
+    spawnError = error;
+  };
+  child.once('error', onError);
+  try {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (spawnError) throw spawnError;
+      if (child.exitCode !== null || child.signalCode !== null) {
+        throw new Error('Chrome 在启动后立即退出');
+      }
+      if (fs.existsSync(portFile)) {
+        const port = Number(
+          String(fs.readFileSync(portFile, 'utf8'))
+            .trim()
+            .split(/\r?\n/)[0],
+        );
+        if (Number.isInteger(port) && port > 0) return port;
+      }
+      await sleep(150);
+    }
+    throw new Error('等待 Chrome 调试端口超时');
+  } finally {
+    child.off('error', onError);
+  }
+}
+
 export class BrowserManager {
   constructor({ dataDir, store, logger = console }) {
     this.dataDir = dataDir;
     this.store = store;
     this.logger = logger;
     this.sessions = new Map();
+    this.loginWindows = new Map();
   }
 
   isOpen(platformId) {
-    return this.sessions.has(platformId);
+    return this.sessions.has(platformId) || this.loginWindows.has(platformId);
   }
 
   openIds() {
-    return [...this.sessions.keys()];
+    return [...new Set([...this.sessions.keys(), ...this.loginWindows.keys()])];
   }
 
   isHeadless(platformId) {
+    if (this.loginWindows.has(platformId)) return false;
     return this.sessions.get(platformId)?.headless ?? null;
   }
 
   isLoginPending(platformId) {
-    return Boolean(this.sessions.get(platformId)?.loginPending);
+    return this.loginWindows.has(platformId);
   }
 
   async #launch(platformId, headless) {
     const userDataDir = path.join(this.dataDir, 'browser', platformId);
     fs.mkdirSync(userDataDir, { recursive: true });
+    const chromiumSandbox = process.env.JOBPILOT_NO_SANDBOX !== '1';
     const baseOptions = {
       headless,
+      chromiumSandbox,
       locale: 'zh-CN',
       timezoneId: 'Asia/Shanghai',
       viewport: { width: 1440, height: 900 },
@@ -85,7 +217,7 @@ export class BrowserManager {
     }
 
     context.setDefaultTimeout(20000);
-    const session = { platformId, context, headless, loginPending: false };
+    const session = { platformId, context, browser: null, headless, kind: 'persistent' };
     this.sessions.set(platformId, session);
     context.on('close', () => {
       if (this.sessions.get(platformId) === session) {
@@ -97,10 +229,13 @@ export class BrowserManager {
 
   async ensureContext(platformId, { headless = false, visible = false } = {}) {
     if (!PLATFORM_META[platformId]) throw new Error(`未知平台：${platformId}`);
+    if (this.loginWindows.has(platformId)) {
+      throw new UserFacingError('请先完成登录确认或关闭登录窗口，再开始浏览器任务');
+    }
     const existing = this.sessions.get(platformId);
     if (existing) {
       if (visible && existing.headless) {
-        await this.close(platformId);
+        await this.#closeSession(platformId);
       } else {
         return existing.context;
       }
@@ -109,40 +244,208 @@ export class BrowserManager {
     return session.context;
   }
 
+  async #pageForSession(session) {
+    const context = session.context;
+    const pages = context.pages().filter((page) => !page.isClosed());
+    const httpPage = pages.find((page) => /^https?:/i.test(page.url()));
+    const otherPage = pages.find(
+      (page) => page.url() && page.url() !== 'about:blank' && !page.url().startsWith('data:'),
+    );
+    const anyVisiblePage = pages.find((page) => page.url() && page.url() !== 'about:blank');
+    return httpPage || otherPage || anyVisiblePage || pages[0] || context.newPage();
+  }
+
   async page(platformId, { headless = false } = {}) {
     const context = await this.ensureContext(platformId, { headless });
-    const pages = context.pages().filter((page) => !page.isClosed());
-    const usable = pages.find((page) => page.url() && page.url() !== 'about:blank') || pages[0];
-    return usable || context.newPage();
+    const session = this.sessions.get(platformId);
+    return this.#pageForSession(session || { context });
+  }
+
+  async #launchLoginWindow(platformId, loginUrl) {
+    const dataDir = path.join(this.dataDir, 'browser', platformId);
+    fs.mkdirSync(dataDir, { recursive: true });
+    const executablePath = resolveBrowserExecutable();
+    if (!executablePath) {
+      throw new UserFacingError(
+        '未找到可用于登录的 Chrome；请安装 Google Chrome，或运行 npx playwright install chromium 后重试',
+      );
+    }
+    const portFile = path.join(dataDir, 'DevToolsActivePort');
+    try {
+      fs.rmSync(portFile, { force: true });
+    } catch {
+      // 忽略无法删除的旧端口文件。
+    }
+    const args = [
+      `--user-data-dir=${dataDir}`,
+      '--remote-debugging-port=0',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--lang=zh-CN',
+      '--disable-search-engine-choice-screen',
+      loginUrl,
+      KEEP_ALIVE_PAGE_URL,
+    ];
+    let child;
+    try {
+      child = spawn(executablePath, args, {
+        stdio: 'ignore',
+        windowsHide: false,
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      throw new UserFacingError(`登录窗口启动失败：${error.message.slice(0, 200)}`);
+    }
+    const entry = {
+      platformId,
+      process: child,
+      port: null,
+      endpoint: '',
+      startedAt: Date.now(),
+    };
+    this.loginWindows.set(platformId, entry);
+    child.on('error', () => {
+      if (this.loginWindows.get(platformId) === entry) {
+        this.loginWindows.delete(platformId);
+      }
+    });
+    child.once('exit', () => {
+      if (this.loginWindows.get(platformId) === entry) {
+        this.loginWindows.delete(platformId);
+      }
+    });
+    try {
+      const port = await waitForDevToolsPort(portFile, child, 15000);
+      entry.port = port;
+      entry.endpoint = `http://127.0.0.1:${port}`;
+      return entry;
+    } catch (error) {
+      if (this.loginWindows.get(platformId) === entry) {
+        this.loginWindows.delete(platformId);
+      }
+      await this.#terminateLoginWindow(entry);
+      throw new UserFacingError(
+        `登录窗口启动失败：${error.message.slice(0, 160)}。若浏览器配置目录正被其他 Chrome 窗口使用，请先关闭它再重试`,
+      );
+    }
+  }
+
+  async #terminateLoginWindow(entry) {
+    const child = entry.process;
+    if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
+    if (process.platform === 'win32') {
+      const graceful = await runCommand(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-Command',
+          `$p = Get-Process -Id ${Number(child.pid)} -ErrorAction SilentlyContinue; if ($p) { $null = $p.CloseMainWindow(); if (-not $p.WaitForExit(6000)) { exit 7 } }`,
+        ],
+        8000,
+      );
+      if (graceful.ok) {
+        await waitForProcessExit(child, 1000);
+        return;
+      }
+    } else {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // 忽略关闭失败。
+        }
+      }
+      if (await waitForProcessExit(child, 5000)) return;
+    }
+    if (process.platform === 'win32') {
+      await runCommand('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], 6000);
+    } else {
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // 忽略强制关闭失败。
+        }
+      }
+    }
+    await waitForProcessExit(child, 1500);
+  }
+
+  async #closeSession(platformId) {
+    const session = this.sessions.get(platformId);
+    if (!session) return false;
+    this.sessions.delete(platformId);
+    if (session.browser) {
+      await session.browser.close().catch(() => {});
+    } else {
+      await session.context.close().catch(() => {});
+    }
+    return true;
   }
 
   async openLogin(platformId) {
     const meta = PLATFORM_META[platformId];
     if (!meta) throw new UserFacingError('未知平台');
-    const existing = this.sessions.get(platformId);
-    if (existing && !existing.headless) {
-      const pages = existing.context.pages().filter((item) => !item.isClosed());
-      const page = pages.find((item) => item.url() && item.url() !== 'about:blank') || pages[0];
-      if (page) {
-        if (this.store?.data?.platforms?.[platformId]?.loggedIn !== 'confirmed') {
-          existing.loginPending = true;
-        }
-        await page.bringToFront().catch(() => {});
-        return { page, reused: true };
-      }
+    if (this.loginWindows.has(platformId)) {
+      return { reused: true, page: null };
     }
-    if (existing) await this.close(platformId);
-    const context = await this.ensureContext(platformId, { visible: true });
-    const session = this.sessions.get(platformId);
-    if (session) session.loginPending = true;
-    const target = context.pages().find((item) => !item.isClosed()) || (await context.newPage());
-    void target.goto(meta.loginUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-    await target.bringToFront().catch(() => {});
-    return { page: target, reused: false };
+    const existing = this.sessions.get(platformId);
+    const confirmed = this.store?.data?.platforms?.[platformId]?.loggedIn === 'confirmed';
+    if (existing && confirmed && !existing.headless) {
+      const page = await this.#pageForSession(existing);
+      await page.bringToFront().catch(() => {});
+      return { reused: true, page };
+    }
+    if (existing) await this.#closeSession(platformId);
+    await this.#launchLoginWindow(platformId, meta.loginUrl);
+    return { reused: false, page: null };
+  }
+
+  async confirmLogin(platformId) {
+    if (!PLATFORM_META[platformId]) throw new UserFacingError('未知平台');
+    const entry = this.loginWindows.get(platformId);
+    if (!entry) {
+      throw new UserFacingError('登录窗口不存在或已关闭，请重新打开登录窗口');
+    }
+    if (entry.process.exitCode !== null || entry.process.signalCode !== null) {
+      this.loginWindows.delete(platformId);
+      throw new UserFacingError('登录窗口已关闭，请重新打开登录窗口');
+    }
+    let browser;
+    try {
+      browser = await chromium.connectOverCDP(entry.endpoint);
+    } catch (error) {
+      if (entry.process.exitCode !== null || entry.process.signalCode !== null) {
+        this.loginWindows.delete(platformId);
+      }
+      throw new UserFacingError(`连接登录窗口失败：${error.message.slice(0, 180)}`);
+    }
+    const context = browser.contexts()[0];
+    if (!context) {
+      await browser.close().catch(() => {});
+      throw new UserFacingError('登录窗口中没有可用的页面，请重新打开登录窗口');
+    }
+    context.setDefaultTimeout(20000);
+    const session = { platformId, context, browser, headless: false, kind: 'cdp' };
+    this.sessions.set(platformId, session);
+    this.loginWindows.delete(platformId);
+    browser.on('disconnected', () => {
+      if (this.sessions.get(platformId) === session) {
+        this.sessions.delete(platformId);
+      }
+    });
+    return session;
   }
 
   async openUrl(platformId, url) {
     if (!PLATFORM_META[platformId]) throw new UserFacingError('未知平台');
+    if (this.loginWindows.has(platformId)) {
+      throw new UserFacingError('登录窗口尚未确认，请先完成登录确认或关闭登录窗口');
+    }
     const context = await this.ensureContext(platformId, { visible: true });
     const page = await context.newPage();
     void page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
@@ -151,15 +454,19 @@ export class BrowserManager {
   }
 
   async close(platformId) {
-    const session = this.sessions.get(platformId);
-    if (!session) return false;
-    this.sessions.delete(platformId);
-    await session.context.close().catch(() => {});
-    return true;
+    let closed = false;
+    const loginWindow = this.loginWindows.get(platformId);
+    if (loginWindow) {
+      this.loginWindows.delete(platformId);
+      await this.#terminateLoginWindow(loginWindow);
+      closed = true;
+    }
+    if (await this.#closeSession(platformId)) closed = true;
+    return closed;
   }
 
   async closeAll() {
-    const ids = [...this.sessions.keys()];
+    const ids = this.openIds();
     await Promise.all(ids.map((id) => this.close(id)));
   }
 }

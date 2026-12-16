@@ -1067,7 +1067,7 @@ async function platformLogin(platformId) {
   if (result.reused) {
     toast('已切换到已打开的浏览器窗口', 'info');
   } else {
-    toast('已打开登录页面：请在浏览器中完成登录，然后回到本页点击「我已完成登录」', 'info');
+    toast('已打开普通 Chrome 登录窗口：请在窗口中完成登录，然后回到本页点击「我已完成登录」', 'info');
   }
   await refreshState({ silent: true });
 }
@@ -1075,7 +1075,7 @@ async function platformLogin(platformId) {
 async function confirmPlatformLogin(platformId) {
   if (!platformId) return;
   await api(`/api/platforms/${encodeURIComponent(platformId)}/login/confirm`, { method: 'POST' });
-  toast('已保存登录状态并关闭浏览器', 'success');
+  toast('已确认登录，浏览器会保持打开并用于后续任务', 'success');
   await refreshState({ silent: true });
 }
 
@@ -1554,9 +1554,11 @@ function renderOverview() {
         stateText = truncateText(platform.lastError, 54);
         stateClass = 'attention';
       }
-      const action = platform.browserOpen
-        ? `<button class="btn btn-ghost btn-sm" type="button" data-view="platforms">${platform.loginPending ? '去确认' : '管理'}</button>`
-        : `<button class="btn btn-ghost btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>${icon('link')}${platform.loggedIn === 'confirmed' ? '打开浏览器' : '去登录'}</button>`;
+      const action = platform.loginPending
+        ? `<button class="btn btn-ghost btn-sm" type="button" data-view="platforms">去确认</button>`
+        : platform.loggedIn === 'confirmed'
+          ? `<button class="btn btn-ghost btn-sm" type="button" data-view="platforms">管理</button>`
+          : `<button class="btn btn-ghost btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>${icon('link')}去登录</button>`;
       return `<div class="platform-row">
         ${platformMark(platform.id)}
         <div class="platform-row-main">
@@ -1917,19 +1919,19 @@ function renderPlatforms() {
             }</div>
           </div>`
         : '';
-      const loginButton = `<button class="btn btn-primary btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>${
-        platform.browserOpen
-          ? platform.browserHeadless
-            ? '打开浏览器'
-            : '切换到浏览器'
-          : platform.loggedIn === 'confirmed'
-            ? '打开浏览器'
-            : '打开登录'
-      }${icon('arrowRight')}</button>`;
-      const confirmButton =
-        platform.browserOpen &&
-        !platform.browserHeadless &&
-        (platform.loginPending || platform.loggedIn !== 'confirmed')
+      let loginButton = '';
+      if (!platform.loginPending) {
+        if (platform.loggedIn === 'confirmed' && platform.browserOpen && !platform.browserHeadless) {
+          loginButton = `<button class="btn btn-primary btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>切换到浏览器${icon('arrowRight')}</button>`;
+        } else if (platform.loggedIn === 'confirmed' && platform.browserOpen && platform.browserHeadless) {
+          loginButton = '';
+        } else if (platform.loggedIn === 'confirmed') {
+          loginButton = `<button class="btn btn-ghost btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>重新登录${icon('arrowRight')}</button>`;
+        } else {
+          loginButton = `<button class="btn btn-primary btn-sm" type="button" data-action="platform-login" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>打开登录${icon('arrowRight')}</button>`;
+        }
+      }
+      const confirmButton = platform.loginPending
         ? `<button class="btn btn-soft btn-sm" type="button" data-action="platform-login-confirm" data-platform="${esc(platform.id)}" ${busy ? 'disabled' : ''}>${icon('check')}我已完成登录</button>`
         : '';
       const closeButton = platform.browserOpen
@@ -1953,7 +1955,7 @@ function renderPlatforms() {
         <div class="platform-actions">
           ${loginButton}${confirmButton}${closeButton}
         </div>
-        <p class="platform-note">${lastLoginText}。登录状态由你手动确认；若之后登录失效，任务会把平台标记为需要处理。</p>
+        <p class="platform-note">${lastLoginText}。登录状态由你手动确认；确认后工具会接管这个浏览器窗口并用于后续任务，任务运行期间请不要手动关闭它。若之后登录失效，任务会把平台标记为需要处理。</p>
       </section>`;
     })
     .join('');
@@ -1962,7 +1964,7 @@ function renderPlatforms() {
       <div class="info-icon">${icon('shield')}</div>
       <div>
         <strong>用你自己的浏览器会话登录</strong>
-        <p>点击「打开登录」后，在独立的 Chrome 窗口中完成扫码或短信登录。JobPilot 不读取、不保存密码，也不会绕过验证码或安全验证；遇到验证时请在浏览器中手动完成。</p>
+        <p>点击「打开登录」后，会启动一个独立的普通 Chrome 窗口。请在窗口中完成扫码或短信登录，然后回到本页点击「我已完成登录」；工具会接管这个窗口用于后续搜索和投递，因此请保持窗口打开。JobPilot 不读取、不保存密码，也不会绕过验证码或安全验证。</p>
       </div>
     </div>
     <div class="platform-grid">${cards}</div>
@@ -1974,8 +1976,8 @@ function renderPlatforms() {
         </div>
       </div>
       <div class="steps">
-        <div class="step-item"><strong><span>1</span>打开登录窗口</strong><p>在浏览器中完成登录；如果平台要求滑块或短信验证，请直接手动完成。</p></div>
-        <div class="step-item"><strong><span>2</span>确认登录状态</strong><p>回到本页点击「我已完成登录」。确认后浏览器会关闭，保存登录会话。</p></div>
+        <div class="step-item"><strong><span>1</span>打开登录窗口</strong><p>在普通 Chrome 窗口中完成登录；如果平台要求滑块或短信验证，请直接手动完成。</p></div>
+        <div class="step-item"><strong><span>2</span>确认登录状态</strong><p>回到本页点击「我已完成登录」。确认后工具会接管该窗口并保留登录会话；任务运行期间请保持窗口打开。</p></div>
         <div class="step-item"><strong><span>3</span>开始求职</strong><p>在总览或职位发现中开始搜索；自动投递模式下会按你的筛选条件投递。</p></div>
       </div>
     </div>`;

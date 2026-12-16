@@ -6,4 +6,6 @@ data/
 Thumbs.db
 tmp/
 tmp-*/
+tmp-*
+.tmp-*
 test/.tmp-*

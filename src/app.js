@@ -104,6 +104,15 @@ export function createApp({ runtime }) {
     };
   }
 
+  function rejectWhileLoginPending(res) {
+    const pendingId = PLATFORM_ORDER.find((id) => browserManager.isLoginPending(id));
+    if (!pendingId) return false;
+    res.status(409).json({
+      error: `请先在「平台账号」完成 ${PLATFORM_META[pendingId].name} 的登录确认，或关闭登录窗口后再开始任务`,
+    });
+    return true;
+  }
+
   function buildState() {
     const data = store.data;
     const jobs = data.jobs;
@@ -135,7 +144,7 @@ export function createApp({ runtime }) {
       logs: task.logs.slice(-200),
     }));
     return {
-      app: { name: 'JobPilot', version: '0.1.0' },
+      app: { name: 'JobPilot', version: '0.1.1' },
       profile: publicProfile(data.profile),
       preferences: data.preferences,
       defaults: { greetingTemplate: DEFAULT_GREETING, greetingVariables: GREETING_VARIABLES },
@@ -213,6 +222,7 @@ export function createApp({ runtime }) {
   });
 
   app.post('/api/search', (req, res) => {
+    if (rejectWhileLoginPending(res)) return;
     const reason = workflow.searchBlockReason();
     if (reason) return res.status(400).json({ error: reason });
     const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -227,6 +237,7 @@ export function createApp({ runtime }) {
   });
 
   app.post('/api/autopilot', (req, res) => {
+    if (rejectWhileLoginPending(res)) return;
     const reason = workflow.searchBlockReason();
     if (reason) return res.status(400).json({ error: reason });
     enqueueTask(res, {
@@ -237,6 +248,7 @@ export function createApp({ runtime }) {
   });
 
   app.post('/api/jobs/apply', (req, res) => {
+    if (rejectWhileLoginPending(res)) return;
     const body = bodyObject(req);
     const ids = Array.isArray(body.ids) ? [...new Set(body.ids.map(String))] : [];
     if (!ids.length) return res.status(400).json({ error: '请先选择要投递的职位' });
@@ -251,6 +263,7 @@ export function createApp({ runtime }) {
   });
 
   app.post('/api/jobs/:id/apply', (req, res) => {
+    if (rejectWhileLoginPending(res)) return;
     const job = findJob(req.params.id);
     if (!job) return res.status(404).json({ error: '职位不存在，可能已被清理' });
     if (job.status === 'applied') return res.status(409).json({ error: '该职位已经投递过' });
@@ -281,6 +294,7 @@ export function createApp({ runtime }) {
   });
 
   app.post('/api/jobs/:id/open', async (req, res) => {
+    if (rejectWhileLoginPending(res)) return;
     if (runner.isRunning()) {
       return res.status(409).json({ error: '任务运行中，请等待完成或停止任务后再打开浏览器' });
     }
@@ -308,13 +322,13 @@ export function createApp({ runtime }) {
     }
     const id = req.params.id;
     if (!PLATFORM_META[id]) return res.status(404).json({ error: '未知平台' });
+    await browserManager.confirmLogin(id);
     const state = store.data.platforms[id];
     state.loggedIn = 'confirmed';
     state.lastLoginAt = nowIso();
     state.lastError = '';
     state.lastErrorAt = null;
     store.save();
-    await browserManager.close(id).catch(() => {});
     res.json({ ok: true, platform: platformSummary(id) });
   });
 

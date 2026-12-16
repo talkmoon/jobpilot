@@ -283,7 +283,7 @@ export class BaseAdapter {
       VERIFY_TEXT_PATTERN.test(info.text)
     ) {
       throw new NeedsAttentionError(
-        `${this.name} 触发了安全验证，请到「平台账号」中打开浏览器手动完成验证后重试`,
+        `${this.name} 触发了安全验证，请到「平台账号」中处理浏览器验证后重试`,
         { kind: 'verification' },
       );
     }

@@ -133,3 +133,27 @@ test('invalid uploads, unknown jobs and malformed JSON return useful errors', as
   assert.equal(crossSite.status, 403);
   assert.equal((await crossSite.json()).error, '拒绝跨站请求');
 });
+
+test('platform login confirmation requires an open login window', async () => {
+  const response = await fetch(`${base}/api/platforms/boss/login/confirm`, { method: 'POST' });
+  assert.equal(response.status, 400);
+  assert.ok((await response.json()).error.includes('登录窗口'));
+});
+
+test('task endpoints are rejected while a login window is pending', async () => {
+  runtime.browserManager.loginWindows.set('boss', {
+    platformId: 'boss',
+    process: { pid: 0, exitCode: null, signalCode: null },
+  });
+  try {
+    const response = await fetch(`${base}/api/search`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{}',
+    });
+    assert.equal(response.status, 409);
+    assert.ok((await response.json()).error.includes('登录确认'));
+  } finally {
+    runtime.browserManager.loginWindows.delete('boss');
+  }
+});
