@@ -861,6 +861,9 @@ async function handleAction(action, element) {
       case 'platform-login':
         await platformLogin(element.dataset.platform);
         break;
+      case 'platform-open-boss-browser':
+        await openBossBrowser();
+        break;
       case 'platform-login-confirm':
         await confirmPlatformLogin(element.dataset.platform);
         break;
@@ -1069,6 +1072,21 @@ async function platformLogin(platformId) {
   } else {
     toast('已打开普通 Chrome 登录窗口：请在窗口中完成登录，然后回到本页点击「我已完成登录」', 'info');
   }
+  await refreshState({ silent: true });
+}
+
+async function openBossBrowser() {
+  if (isBusy()) {
+    toast('任务运行中，请等待完成后再打开 BOSS 浏览器', 'info');
+    return;
+  }
+  const result = await api('/api/platforms/boss/browser', { method: 'POST' });
+  toast(
+    result.reused
+      ? '已切换到 BOSS 专用 Chrome 窗口'
+      : '已打开 BOSS 专用 Chrome 窗口；请在地址栏输入 chrome://extensions 安装扩展',
+    'info',
+  );
   await refreshState({ silent: true });
 }
 
@@ -1919,6 +1937,23 @@ function renderPlatforms() {
             }</div>
           </div>`
         : '';
+      const bossExtensionMissing =
+        platform.id === 'boss' && platform.enabled && !state.bossExtension?.connected;
+      const bossExtensionBlock = bossExtensionMissing
+        ? `<div class="inline-alert">
+            ${icon('alert')}
+            <div>
+              <strong>BOSS 浏览器助手未连接。</strong>
+              BOSS直聘 的搜索需要通过浏览器助手扩展执行。如果尚未安装：<br />
+              1. 点击下方按钮打开 BOSS 专用 Chrome；<br />
+              2. 在地址栏输入 <strong>chrome://extensions</strong> 并回车；<br />
+              3. 开启「开发者模式」，点击「加载已解压的扩展程序」，选择下面的目录（只需安装一次）。
+              <br />如果已经安装，打开 BOSS 浏览器窗口后会自动连接。
+              <div class="extension-path">${esc(state.bossExtension?.extensionDir || 'extension/boss')}</div>
+              <div style="margin-top:8px"><button class="btn btn-ghost btn-sm" type="button" data-action="platform-open-boss-browser" data-platform="boss" ${busy ? 'disabled' : ''}>打开 BOSS 浏览器</button></div>
+            </div>
+          </div>`
+        : '';
       let loginButton = '';
       if (!platform.loginPending) {
         if (platform.loggedIn === 'confirmed' && platform.browserOpen && !platform.browserHeadless) {
@@ -1940,6 +1975,12 @@ function renderPlatforms() {
       const lastLoginText = platform.lastLoginAt
         ? `上次确认登录：${esc(fmtWhen(platform.lastLoginAt))}`
         : '还没有确认过登录';
+      const extensionNote =
+        platform.id === 'boss' && state.bossExtension?.connected ? ' BOSS 浏览器助手已连接。' : '';
+      const followupNote =
+        platform.id === 'boss'
+          ? '登录状态由你手动确认；确认后窗口会保持打开，BOSS直聘 搜索会通过浏览器助手扩展在该窗口中执行，任务运行期间请不要手动关闭它。'
+          : '登录状态由你手动确认；确认后工具会接管这个浏览器窗口并用于后续任务，任务运行期间请不要手动关闭它。';
       return `<section class="card card-pad platform-card">
         <div class="platform-head">
           ${platformMark(platform.id, true)}
@@ -1952,10 +1993,11 @@ function renderPlatforms() {
         <p class="platform-hint">${esc(platform.hint || '')}</p>
         ${!platform.enabled ? '<p class="platform-note">当前设置中未启用该平台，可在「系统设置」中勾选启用。</p>' : ''}
         ${errorBlock}
+        ${bossExtensionBlock}
         <div class="platform-actions">
           ${loginButton}${confirmButton}${closeButton}
         </div>
-        <p class="platform-note">${lastLoginText}。登录状态由你手动确认；确认后工具会接管这个浏览器窗口并用于后续任务，任务运行期间请不要手动关闭它。若之后登录失效，任务会把平台标记为需要处理。</p>
+        <p class="platform-note">${lastLoginText}。${extensionNote}${followupNote}若之后登录失效，任务会把平台标记为需要处理。</p>
       </section>`;
     })
     .join('');
@@ -1964,7 +2006,7 @@ function renderPlatforms() {
       <div class="info-icon">${icon('shield')}</div>
       <div>
         <strong>用你自己的浏览器会话登录</strong>
-        <p>点击「打开登录」后，会启动一个独立的普通 Chrome 窗口。请在窗口中完成扫码或短信登录，然后回到本页点击「我已完成登录」；工具会接管这个窗口用于后续搜索和投递，因此请保持窗口打开。JobPilot 不读取、不保存密码，也不会绕过验证码或安全验证。</p>
+        <p>点击「打开登录」后，会启动一个独立的普通 Chrome 窗口。请在窗口中完成扫码或短信登录，然后回到本页点击「我已完成登录」；确认后请保持窗口打开，后续任务会复用它。BOSS直聘 需要在这个专用 Chrome 中安装一次浏览器助手扩展（见 BOSS 卡片）。JobPilot 不读取、不保存密码，也不会绕过验证码或安全验证。</p>
       </div>
     </div>
     <div class="platform-grid">${cards}</div>
@@ -1977,7 +2019,7 @@ function renderPlatforms() {
       </div>
       <div class="steps">
         <div class="step-item"><strong><span>1</span>打开登录窗口</strong><p>在普通 Chrome 窗口中完成登录；如果平台要求滑块或短信验证，请直接手动完成。</p></div>
-        <div class="step-item"><strong><span>2</span>确认登录状态</strong><p>回到本页点击「我已完成登录」。确认后工具会接管该窗口并保留登录会话；任务运行期间请保持窗口打开。</p></div>
+        <div class="step-item"><strong><span>2</span>确认登录状态</strong><p>回到本页点击「我已完成登录」。确认后窗口会保持打开并保留登录会话；BOSS直聘 还需要在这个专用 Chrome 中加载一次浏览器助手扩展。</p></div>
         <div class="step-item"><strong><span>3</span>开始求职</strong><p>在总览或职位发现中开始搜索；自动投递模式下会按你的筛选条件投递。</p></div>
       </div>
     </div>`;

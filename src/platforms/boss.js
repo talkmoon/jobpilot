@@ -7,7 +7,74 @@ import {
   inferMetaFromLines,
 } from './base.js';
 import { PLATFORM_META } from './meta.js';
-import { cityCode } from './cities.js';
+import { CITY_CODES, cityCode } from './cities.js';
+
+const BOSS_KNOWN_CITIES = new Set(Object.keys(CITY_CODES.boss || {}));
+const BOSS_META_LINE =
+  /^(?:\d+(?:\.\d+)?(?:\s*[-~–—至]\s*\d+(?:\.\d+)?)?\s*年(?:以上|以下)?|应届生?|在校生?|实习生?|经验不限|无经验)$|^(?:统招)?(?:本科|硕士|博士|大专|中专|高中|学历不限|初中|MBA|EMBA)(?:及以上)?$/;
+const BOSS_BENEFIT_LINE =
+  /^(?:五险一金|定期体检|加班补助|年终奖|带薪年假|员工旅游|餐补|通讯补贴|交通补助|节日福利|零食下午茶|股票期权|全勤奖|绩效奖金|住房补贴|补充医疗保险|弹性工作|免费班车|高温补贴|采暖补贴|包吃|包住)$/;
+const BOSS_COMPANY_HINT =
+  /公司|科技|集团|有限|银行|医院|学校|中心|工作室|研究院|事务所|信息|网络|电子|通信|文化|传媒|教育|咨询|实业|发展|软件|技术|人力|招聘/;
+
+function looksLikeBossSalaryLine(line) {
+  return (
+    /[\uE000-\uF8FF]/.test(line) ||
+    /^(?:\d+(?:\.\d+)?(?:\s*[-~–—至]\s*\d+(?:\.\d+)?)?\s*(?:[KkＫwW万]|元)(?:\/?(?:月|年))?(?:·\s*\d+\s*薪)?|面议)$/.test(
+      line,
+    )
+  );
+}
+
+function inferBossCompanyAndCity(lines, title, cardText = '') {
+  const list = Array.isArray(lines) ? lines.map((line) => String(line || '').trim()).filter(Boolean) : [];
+  let city = '';
+  let cityIndex = -1;
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const base = list[index].split(/[·\-—]/)[0];
+    if (BOSS_KNOWN_CITIES.has(base)) {
+      city = list[index];
+      cityIndex = index;
+      break;
+    }
+  }
+  if (!city) {
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (/^[\u4e00-\u9fa5]{2,8}·[\u4e00-\u9fa5A-Za-z0-9·\-]{1,36}$/.test(list[index])) {
+        city = list[index];
+        cityIndex = index;
+        break;
+      }
+    }
+  }
+  let company = '';
+  const start = cityIndex >= 0 ? cityIndex - 1 : list.length - 1;
+  for (let index = start; index >= 0; index -= 1) {
+    const line = list[index];
+    if (!line || line === title) continue;
+    if (BOSS_META_LINE.test(line) || BOSS_BENEFIT_LINE.test(line) || looksLikeBossSalaryLine(line)) continue;
+    if (line === city) continue;
+    if (BOSS_COMPANY_HINT.test(line)) {
+      company = line;
+      break;
+    }
+    if (!company) company = line;
+  }
+  if (!company && cardText) {
+    const tokens = String(cardText).split(/\s+/).filter(Boolean);
+    for (let index = tokens.length - 1; index >= 0; index -= 1) {
+      const token = tokens[index];
+      if (!token || token === title || token === city) continue;
+      if (BOSS_META_LINE.test(token) || BOSS_BENEFIT_LINE.test(token) || looksLikeBossSalaryLine(token)) continue;
+      if (title && title.includes(token)) continue;
+      if (BOSS_COMPANY_HINT.test(token)) {
+        company = token;
+        break;
+      }
+    }
+  }
+  return { company, city };
+}
 
 export class BossAdapter extends BaseAdapter {
   constructor() {
@@ -61,6 +128,17 @@ export class BossAdapter extends BaseAdapter {
     const match = String(url).match(/\/job_detail\/([^/?#]+)\.html/i);
     if (match) return `https://www.zhipin.com/job_detail/${match[1]}.html`;
     return super.canonicalJobUrl(url);
+  }
+
+  toJob(raw, keyword, extras) {
+    const job = super.toJob(raw, keyword, extras);
+    if (!job) return job;
+    if (!job.company || !job.city) {
+      const inferred = inferBossCompanyAndCity(raw.lines, raw.title || job.title, raw.cardText);
+      if (!job.company && inferred.company) job.company = inferred.company.slice(0, 160);
+      if (!job.city && inferred.city) job.city = inferred.city.slice(0, 80);
+    }
+    return job;
   }
 
   async extractJobs(page) {

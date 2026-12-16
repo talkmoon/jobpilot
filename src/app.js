@@ -144,7 +144,7 @@ export function createApp({ runtime }) {
       logs: task.logs.slice(-200),
     }));
     return {
-      app: { name: 'JobPilot', version: '0.1.2' },
+      app: { name: 'JobPilot', version: '0.2.0' },
       profile: publicProfile(data.profile),
       preferences: data.preferences,
       defaults: { greetingTemplate: DEFAULT_GREETING, greetingVariables: GREETING_VARIABLES },
@@ -156,6 +156,10 @@ export function createApp({ runtime }) {
       queuedCount: runner.queuedCount(),
       stats,
       dataDir: runtime.dataDir,
+      bossExtension: {
+        connected: Boolean(runtime.bossExtensionBridge?.isConnected()),
+        extensionDir: runtime.bossExtensionBridge?.extensionDir || '',
+      },
     };
   }
 
@@ -313,6 +317,19 @@ export function createApp({ runtime }) {
     const id = req.params.id;
     if (!PLATFORM_META[id]) return res.status(404).json({ error: '未知平台' });
     const result = await browserManager.openLogin(id);
+    res.json({ ok: true, reused: result.reused });
+  });
+
+  app.post('/api/platforms/:id/browser', async (req, res) => {
+    if (runner.isRunning()) {
+      return res.status(409).json({ error: '任务运行中，请等待完成后再打开浏览器' });
+    }
+    const id = req.params.id;
+    if (!PLATFORM_META[id]) return res.status(404).json({ error: '未知平台' });
+    if (id !== 'boss') {
+      return res.status(400).json({ error: '当前只有 BOSS直聘 支持直接打开专用浏览器' });
+    }
+    const result = await browserManager.openBossBrowser();
     res.json({ ok: true, reused: result.reused });
   });
 

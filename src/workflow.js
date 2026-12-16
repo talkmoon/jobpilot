@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { NeedsAttentionError, UserFacingError } from './errors.js';
+import { NeedsAttentionError, NeedsLoginError, UserFacingError } from './errors.js';
 import { buildGreeting } from './greeting.js';
 import { isJobMatch, matchJob } from './matcher.js';
 import { adapters } from './platforms/index.js';
@@ -25,6 +25,7 @@ export function createWorkflow({
   dataDir,
   logger = console,
   platformAdapters = adapters,
+  bossExtensionBridge = null,
 }) {
   function prefs() {
     return store.data.preferences;
@@ -157,15 +158,35 @@ export function createWorkflow({
     for (const platformId of targets) {
       const adapter = platformAdapters[platformId];
       const platformStats = { scanned: 0, found: 0, added: 0, updated: 0, skipped: 0 };
-      let page;
-      try {
-        page = await browserManager.page(platformId, { headless: !current.showBrowser });
-      } catch (error) {
-        markPlatformError(platformId, error);
-        ctx.log(`${adapter.name}：${error.message}`);
-        stats.platforms[platformId] = platformStats;
-        platformErrors.push(error);
-        continue;
+      const useBossExtension = platformId === 'boss' && Boolean(bossExtensionBridge);
+      let page = null;
+      if (useBossExtension) {
+        try {
+          if (store.data.platforms.boss?.loggedIn !== 'confirmed') {
+            throw new NeedsLoginError('需要先在「平台账号」完成 BOSS直聘 登录确认');
+          }
+          await browserManager.ensureBossBrowser?.();
+          if (!bossExtensionBridge.isConnected()) {
+            ctx.log(`${adapter.name}：正在连接 BOSS 浏览器助手…`);
+            await bossExtensionBridge.waitForConnection(15000);
+          }
+        } catch (error) {
+          markPlatformError(platformId, error);
+          ctx.log(`${adapter.name}：${error.message}`);
+          stats.platforms[platformId] = platformStats;
+          platformErrors.push(error);
+          continue;
+        }
+      } else {
+        try {
+          page = await browserManager.page(platformId, { headless: !current.showBrowser });
+        } catch (error) {
+          markPlatformError(platformId, error);
+          ctx.log(`${adapter.name}：${error.message}`);
+          stats.platforms[platformId] = platformStats;
+          platformErrors.push(error);
+          continue;
+        }
       }
 
       let siteFailure = null;
@@ -181,7 +202,23 @@ export function createWorkflow({
           ctx.log(
             `${adapter.name}：搜索「${item.keyword}」${item.city ? ` · ${item.city}` : ''} · 第 ${item.page} 页`,
           );
-          const jobs = await adapter.collect(page, item, searchControl);
+          let jobs;
+          if (useBossExtension) {
+            const url = adapter.searchUrl(item);
+            const { jobs: rawJobs } = await bossExtensionBridge.search({
+              url,
+              keyword: item.keyword,
+              city: item.city || '',
+              page: item.page,
+              log: (text) => ctx.log(`${adapter.name}：${text}`),
+              throwIfCancelled: () => ctx.throwIfCancelled(),
+            });
+            jobs = rawJobs
+              .map((raw) => adapter.toJob(raw, item.keyword, { sourceUrl: url }))
+              .filter(Boolean);
+          } else {
+            jobs = await adapter.collect(page, item, searchControl);
+          }
           let matchedInPage = 0;
           let addedInPage = 0;
           let updatedInPage = 0;

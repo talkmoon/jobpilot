@@ -1746,6 +1746,14 @@ svg {
   margin-top: 2px;
 }
 
+.extension-path {
+  margin-top: 6px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
 .inline-alert.red {
   border-color: #f2d6d6;
   background: #fdf1f1;

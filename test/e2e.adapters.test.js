@@ -104,6 +104,32 @@ test('BossAdapter uses the current BOSS search results route', () => {
   assert.equal(adapters.boss.isSearchUrl('https://www.zhipin.com/'), false);
 });
 
+test('BossAdapter infers company and city from BOSS search card text', () => {
+  const job = adapters.boss.toJob(
+    {
+      url: 'https://www.zhipin.com/job_detail/test-1.html',
+      title: '后端开发',
+      lines: ['后端开发', '-K·薪', '经验不限', '本科', '上海万宝盛华信息科技', '西安·雁塔区·鱼化寨'],
+    },
+    '后端开发',
+  );
+  assert.equal(job.company, '上海万宝盛华信息科技');
+  assert.equal(job.city, '西安·雁塔区·鱼化寨');
+  assert.equal(job.experience, '经验不限');
+  assert.equal(job.degree, '本科');
+  const fallbackJob = adapters.boss.toJob(
+    {
+      url: 'https://www.zhipin.com/job_detail/test-2.html',
+      title: '后端开发',
+      lines: ['后端开发', '15-25K', '经验不限', '本科', '西安·雁塔区·鱼化寨'],
+      cardText: '后端开发 15-25K 经验不限 本科 上海万宝盛华信息科技 西安·雁塔区·鱼化寨',
+    },
+    '后端开发',
+  );
+  assert.equal(fallbackJob.company, '上海万宝盛华信息科技');
+  assert.equal(fallbackJob.city, '西安·雁塔区·鱼化寨');
+});
+
 test('BaseAdapter waits for manual verification and then continues collecting', async (t) => {
   const dataDir = tempDir('verify');
   const launched = await launchMockPage(t, dataDir);

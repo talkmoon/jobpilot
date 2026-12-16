@@ -44,6 +44,7 @@ if (!server) {
 
 const address = server.address();
 const url = `http://${HOST}:${address.port}`;
+runtime.bossExtensionBridge.attach(server);
 console.log('');
 console.log('  JobPilot 求职助手已启动');
 console.log(`  打开浏览器访问：${url}`);
@@ -56,6 +57,7 @@ async function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n收到 ${signal}，正在关闭浏览器并保存状态…`);
+  runtime.bossExtensionBridge.close();
   await runtime.browserManager.closeAll().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 4000).unref();

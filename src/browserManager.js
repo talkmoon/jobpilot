@@ -123,6 +123,22 @@ function waitForProcessExit(child, timeoutMs) {
   });
 }
 
+function waitForSpawn(child) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    child.once('spawn', () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    });
+    child.once('error', (error) => {
+      if (settled) return;
+      settled = true;
+      reject(error);
+    });
+  });
+}
+
 async function waitForDevToolsPort(portFile, child, timeoutMs = 15000) {
   let spawnError = null;
   const onError = (error) => {
@@ -159,18 +175,29 @@ export class BrowserManager {
     this.logger = logger;
     this.sessions = new Map();
     this.loginWindows = new Map();
+    this.nativeWindows = new Map();
   }
 
   isOpen(platformId) {
-    return this.sessions.has(platformId) || this.loginWindows.has(platformId);
+    return (
+      this.sessions.has(platformId) ||
+      this.loginWindows.has(platformId) ||
+      this.nativeWindows.has(platformId)
+    );
   }
 
   openIds() {
-    return [...new Set([...this.sessions.keys(), ...this.loginWindows.keys()])];
+    return [
+      ...new Set([
+        ...this.sessions.keys(),
+        ...this.loginWindows.keys(),
+        ...this.nativeWindows.keys(),
+      ]),
+    ];
   }
 
   isHeadless(platformId) {
-    if (this.loginWindows.has(platformId)) return false;
+    if (this.loginWindows.has(platformId) || this.nativeWindows.has(platformId)) return false;
     return this.sessions.get(platformId)?.headless ?? null;
   }
 
@@ -231,6 +258,11 @@ export class BrowserManager {
     if (!PLATFORM_META[platformId]) throw new Error(`未知平台：${platformId}`);
     if (this.loginWindows.has(platformId)) {
       throw new UserFacingError('请先完成登录确认或关闭登录窗口，再开始浏览器任务');
+    }
+    if (platformId === 'boss' && this.nativeWindows.has(platformId)) {
+      const entry = this.nativeWindows.get(platformId);
+      this.nativeWindows.delete(platformId);
+      await this.#terminateLoginWindow(entry);
     }
     const existing = this.sessions.get(platformId);
     if (existing) {
@@ -330,6 +362,103 @@ export class BrowserManager {
     }
   }
 
+  async #launchBossWindow(url, { pending = false } = {}) {
+    const platformId = 'boss';
+    const dataDir = path.join(this.dataDir, 'browser', platformId);
+    fs.mkdirSync(dataDir, { recursive: true });
+    const executablePath = resolveBrowserExecutable();
+    if (!executablePath) {
+      throw new UserFacingError(
+        '未找到可用于 BOSS直聘 的 Chrome；请安装 Google Chrome 后重试',
+      );
+    }
+    const args = [
+      `--user-data-dir=${dataDir}`,
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--lang=zh-CN',
+      '--disable-search-engine-choice-screen',
+      url,
+      KEEP_ALIVE_PAGE_URL,
+    ];
+    let child;
+    try {
+      child = spawn(executablePath, args, {
+        stdio: 'ignore',
+        windowsHide: false,
+        detached: process.platform !== 'win32',
+      });
+    } catch (error) {
+      throw new UserFacingError(`BOSS直聘 浏览器启动失败：${error.message.slice(0, 200)}`);
+    }
+    const entry = {
+      platformId,
+      process: child,
+      startedAt: Date.now(),
+      kind: 'native',
+    };
+    const target = pending ? this.loginWindows : this.nativeWindows;
+    target.set(platformId, entry);
+    const cleanup = () => {
+      if (target.get(platformId) === entry) target.delete(platformId);
+    };
+    child.on('error', cleanup);
+    child.once('exit', cleanup);
+    try {
+      await waitForSpawn(child);
+      return entry;
+    } catch (error) {
+      cleanup();
+      throw new UserFacingError(`BOSS直聘 浏览器启动失败：${error.message.slice(0, 200)}`);
+    }
+  }
+
+  async ensureBossBrowser() {
+    const platformId = 'boss';
+    if (this.loginWindows.has(platformId)) {
+      throw new UserFacingError('请先完成 BOSS直聘 登录确认，或关闭登录窗口后再开始任务');
+    }
+    const existing = this.nativeWindows.get(platformId);
+    if (existing) return existing;
+    if (this.sessions.has(platformId)) await this.#closeSession(platformId);
+    return this.#launchBossWindow(PLATFORM_META.boss.homepage, { pending: false });
+  }
+
+  async focus(platformId) {
+    const entry = this.nativeWindows.get(platformId) || this.loginWindows.get(platformId);
+    if (!entry) return false;
+    if (process.platform !== 'win32') return true;
+    const pid = Number(entry.process?.pid);
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    const result = await runCommand(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-Command',
+        `$ws = New-Object -ComObject WScript.Shell; $null = $ws.AppActivate(${pid})`,
+      ],
+      5000,
+    );
+    return result.ok;
+  }
+
+  async openBossBrowser() {
+    const platformId = 'boss';
+    if (this.loginWindows.has(platformId) || this.nativeWindows.has(platformId)) {
+      await this.focus(platformId);
+      return { reused: true };
+    }
+    if (this.sessions.has(platformId)) await this.#closeSession(platformId);
+    const confirmed = this.store?.data?.platforms?.[platformId]?.loggedIn === 'confirmed';
+    if (confirmed) {
+      await this.#launchBossWindow(PLATFORM_META.boss.homepage, { pending: false });
+    } else {
+      await this.#launchBossWindow(PLATFORM_META.boss.loginUrl, { pending: true });
+    }
+    await this.focus(platformId);
+    return { reused: false };
+  }
+
   async #terminateLoginWindow(entry) {
     const child = entry.process;
     if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -391,16 +520,30 @@ export class BrowserManager {
     const meta = PLATFORM_META[platformId];
     if (!meta) throw new UserFacingError('未知平台');
     if (this.loginWindows.has(platformId)) {
+      if (platformId === 'boss') await this.focus(platformId);
+      return { reused: true, page: null };
+    }
+    const confirmed = this.store?.data?.platforms?.[platformId]?.loggedIn === 'confirmed';
+    if (platformId === 'boss' && this.nativeWindows.has(platformId)) {
+      if (!confirmed) {
+        const entry = this.nativeWindows.get(platformId);
+        this.nativeWindows.delete(platformId);
+        this.loginWindows.set(platformId, entry);
+      }
+      await this.focus(platformId);
       return { reused: true, page: null };
     }
     const existing = this.sessions.get(platformId);
-    const confirmed = this.store?.data?.platforms?.[platformId]?.loggedIn === 'confirmed';
     if (existing && confirmed && !existing.headless) {
       const page = await this.#pageForSession(existing);
       await page.bringToFront().catch(() => {});
       return { reused: true, page };
     }
     if (existing) await this.#closeSession(platformId);
+    if (platformId === 'boss') {
+      await this.#launchBossWindow(meta.loginUrl, { pending: true });
+      return { reused: false, page: null };
+    }
     await this.#launchLoginWindow(platformId, meta.loginUrl);
     return { reused: false, page: null };
   }
@@ -414,6 +557,11 @@ export class BrowserManager {
     if (entry.process.exitCode !== null || entry.process.signalCode !== null) {
       this.loginWindows.delete(platformId);
       throw new UserFacingError('登录窗口已关闭，请重新打开登录窗口');
+    }
+    if (platformId === 'boss' && entry.kind === 'native') {
+      this.loginWindows.delete(platformId);
+      this.nativeWindows.set(platformId, entry);
+      return { kind: 'native', platformId };
     }
     let browser;
     try {
@@ -455,10 +603,11 @@ export class BrowserManager {
 
   async close(platformId) {
     let closed = false;
-    const loginWindow = this.loginWindows.get(platformId);
-    if (loginWindow) {
-      this.loginWindows.delete(platformId);
-      await this.#terminateLoginWindow(loginWindow);
+    for (const map of [this.loginWindows, this.nativeWindows]) {
+      const entry = map.get(platformId);
+      if (!entry) continue;
+      map.delete(platformId);
+      await this.#terminateLoginWindow(entry);
       closed = true;
     }
     if (await this.#closeSession(platformId)) closed = true;

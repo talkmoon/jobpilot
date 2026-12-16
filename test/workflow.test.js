@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { normalizePreferences, normalizeProfile } from '../src/defaults.js';
 import { NeedsLoginError } from '../src/errors.js';
+import { BossAdapter } from '../src/platforms/boss.js';
 import { JsonStore } from '../src/store.js';
 import { createWorkflow } from '../src/workflow.js';
 
@@ -44,7 +45,14 @@ function makeContext() {
   };
 }
 
-function setup({ preferences = {}, profile = {}, adapter }) {
+function setup({
+  preferences = {},
+  profile = {},
+  adapter,
+  browserManager = null,
+  platformAdapters = null,
+  bossExtensionBridge = null,
+}) {
   const dir = tempDir();
   const store = new JsonStore(path.join(dir, 'jobpilot.json'));
   store.data.preferences = normalizePreferences({
@@ -68,13 +76,14 @@ function setup({ preferences = {}, profile = {}, adapter }) {
   const workflow = createWorkflow({
     store,
     dataDir: dir,
-    browserManager: {
+    browserManager: browserManager || {
       async page() {
         return {};
       },
     },
     logger: { debug() {} },
-    platformAdapters: { job51: adapter },
+    platformAdapters: platformAdapters || { job51: adapter },
+    bossExtensionBridge,
   });
   return { dir, store, workflow };
 }
@@ -116,6 +125,60 @@ test('runSearchTask stores matches, filters by preferences, and deduplicates', a
     assert.equal(second.updated, 2);
     assert.equal(store.data.jobs.length, 2);
     assert.ok(ctx.logs.some((line) => line.includes('搜索完成')));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('runSearchTask routes BOSS search through the browser extension bridge', async () => {
+  let ensureBrowserCalls = 0;
+  let playwrightPageCalls = 0;
+  const searchCalls = [];
+  const bridge = {
+    isConnected: () => true,
+    waitForConnection: async () => true,
+    async search(options) {
+      searchCalls.push(options);
+      return {
+        jobs: [
+          {
+            url: 'https://www.zhipin.com/job_detail/abc123.html',
+            title: '前端开发工程师',
+            company: '示例科技',
+            salary: '20-30k',
+            city: '西安',
+            lines: ['3-5年', '本科', 'React'],
+            cardText: '负责 React 前端开发',
+          },
+        ],
+      };
+    },
+  };
+  const { dir, store, workflow } = setup({
+    preferences: { keywords: ['前端开发'], cities: ['西安'], platforms: ['boss'] },
+    platformAdapters: { boss: new BossAdapter() },
+    bossExtensionBridge: bridge,
+    browserManager: {
+      async ensureBossBrowser() {
+        ensureBrowserCalls += 1;
+      },
+      async page() {
+        playwrightPageCalls += 1;
+        throw new Error('BOSS 搜索不应启动 Playwright 页面');
+      },
+    },
+  });
+  try {
+    store.data.platforms.boss.loggedIn = 'confirmed';
+    store.save();
+    const ctx = makeContext();
+    const result = await workflow.runSearchTask(ctx, { platformIds: ['boss'] });
+    assert.equal(ensureBrowserCalls, 1);
+    assert.equal(playwrightPageCalls, 0);
+    assert.equal(searchCalls.length, 1);
+    assert.match(searchCalls[0].url, /^https:\/\/www\.zhipin\.com\/web\/geek\/jobs\?/);
+    assert.ok(store.data.jobs.some((job) => job.id === 'boss:abc123'));
+    assert.equal(result.found, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
